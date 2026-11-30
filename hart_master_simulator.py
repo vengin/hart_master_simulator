@@ -738,7 +738,20 @@ class AutoPollWorker(QThread):
 
 
 # --- STYLE ------------------------------------------------------------------
-STYLE = ""
+# Next to this script, so the app also starts from another working directory
+STYLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style.qss")
+
+
+def load_stylesheet() -> str:
+  """Contents of style.qss, or "" (default Qt look) if it can't be read."""
+  try:
+    with open(STYLE_PATH, "r", encoding="utf-8") as f:
+      return f.read()
+  except OSError as e:
+    print(f"Failed to load {STYLE_PATH}: {e}")
+    return ""
+
+
 # Color tags for log text
 LOG_TX_COLOR = "#60a5fa"
 LOG_RX_OK_COLOR = "#34d399"
@@ -1149,12 +1162,7 @@ class HartMasterSim(QMainWindow):
     for table in self.findChildren(QTableWidget):
       table.setAlternatingRowColors(False)
       table.setItemDelegate(StripeDelegate(table))
-#    self.setStyleSheet(STYLE)
-    try:
-      with open("style.qss", "r") as f:
-        self.setStyleSheet(f.read())
-    except Exception as e:
-      print(f"Failed to load style.qss: {e}")
+    self.setStyleSheet(load_stylesheet())
     # Visual click feedback: briefly flash every button (see style.qss)
     for btn in self.findChildren(QPushButton):
       btn.clicked.connect(lambda _checked=False, b=btn: self._flash_button(b))
@@ -2719,10 +2727,6 @@ class HartMasterSim(QMainWindow):
 
 def main():
   app = QApplication(sys.argv)
-#  with open("style.qss", "r", encoding="utf-8") as f:
-#    app.setStyleSheet(f.read())
-  with open("style.qss", "r", encoding="utf-8") as f:
-    STYLE = f.read()
   app.setApplicationName("HART Master Simulator")
   win = HartMasterSim()
   win.show()

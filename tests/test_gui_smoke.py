@@ -163,3 +163,32 @@ def test_gui_checked_scenarios_are_remembered(app, window):
   finally:
     w2._worker.stop()
     w2.close()
+
+
+# --------------------------------------------------------------- review fixes
+def test_stylesheet_loads_when_started_from_another_directory(app, monkeypatch, tmp_path):
+  monkeypatch.chdir(tmp_path)
+  monkeypatch.setattr(sim.HartMasterSim, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+  w = sim.HartMasterSim()
+  try:
+    assert "QPushButton" in w.styleSheet()
+  finally:
+    w._worker.stop()
+    w.close()
+
+
+def test_main_starts_from_another_directory(monkeypatch, tmp_path):
+  monkeypatch.chdir(tmp_path)
+
+  class FakeApp:
+    def __init__(self, argv): pass
+    def setApplicationName(self, n): pass
+    def exec_(self): return 0
+
+  class FakeWin:
+    def show(self): pass
+
+  monkeypatch.setattr(sim, "QApplication", FakeApp)
+  monkeypatch.setattr(sim, "HartMasterSim", FakeWin)
+  monkeypatch.setattr(sim.sys, "exit", lambda code=0: None)
+  sim.main()
