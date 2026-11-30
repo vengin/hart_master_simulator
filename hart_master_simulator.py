@@ -468,8 +468,6 @@ def decode_cmd0(payload: bytes) -> dict:
     "Device ID": f"{dev_id[0]:02X}:{dev_id[1]:02X}:{dev_id[2]:02X}",
     "_unique_id": bytes([mfr_id & ADDR_MASK, dev_type]) + bytes(dev_id),
   }
-  result.update(extra)
-  return result
 
 
 def decode_cmd1(payload: bytes) -> dict:
@@ -598,7 +596,7 @@ def decode_cmd20(payload: bytes) -> dict:
     return {"error": f"Invalid payload length for Cmd20: {len(payload)} bytes (need 32)"}
 
   try:
-    long_tag = payload.decode('latin-1').strip()
+    long_tag = payload.decode('latin-1').rstrip(" \x00").strip()   # space or NUL padded
   except Exception as e:
     return {"error": f"Decoding failed: {str(e)}"}
 

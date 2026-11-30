@@ -637,3 +637,8 @@ def test_latency_measured_from_end_of_transmission(monkeypatch, native):
   got, latency_ms, _raw = sim.hart_exchange(TimedPort(reply, 0.150, native), frame, 1.0)
   assert got == reply
   assert abs(latency_ms - 150) < 20, latency_ms
+
+
+def test_long_tag_strips_nul_and_space_padding():
+  assert sim.decode_cmd20(b"ABC" + bytes(29))["Long Tag"] == "ABC"
+  assert sim.decode_cmd20(b"ABC" + b" " * 29)["Long Tag"] == "ABC"
