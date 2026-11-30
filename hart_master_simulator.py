@@ -310,10 +310,12 @@ def extract_reply(raw: bytes, request: bytes) -> bytes:
   return raw if raw.strip(b"\xff") else b""
 
 
-def hart_exchange(port, frame: bytes, timeout_s: float) -> tuple[bytes, float, bytes]:
+def hart_exchange(port, frame: bytes, timeout_s: float,
+                  stop_evt: threading.Event | None = None) -> tuple[bytes, float, bytes]:
   """Send `frame`, collect the answer. Returns (reply, latency_ms, raw):
   reply = slave bytes without any echo of the request (b"" = no response),
-  latency from end of our transmission to the first reply byte."""
+  latency from end of our transmission to the first reply byte.
+  Setting `stop_evt` ends the wait for the answer early (abort/disconnect)."""
   port.reset_input_buffer()
   port.write(frame)
   port.flush()
@@ -327,6 +329,8 @@ def hart_exchange(port, frame: bytes, timeout_s: float) -> tuple[bytes, float, b
   arrivals = []                      # (offset in raw, arrival time) per chunk
   deadline = t_tx_end + timeout_s
   while time.perf_counter() < deadline:
+    if stop_evt is not None and stop_evt.is_set():
+      break
     waiting = port.in_waiting
     if waiting:
       chunk = port.read(waiting)
@@ -622,6 +626,7 @@ class HartWorker(QThread):
     # Held for every request/response on the port; the ScenarioRunner uses the
     # same lock, so two threads never talk on the bus at the same time
     self.io_lock = threading.Lock()
+    self._cancel = threading.Event()    # ends an exchange in flight
 
   def connect_port(self, port_name: str, preambles: int = 5,
                    master_type: str = "primary", timeout: float = 2.0) -> bool:
@@ -643,9 +648,15 @@ class HartWorker(QThread):
       return False
 
   def disconnect_port(self):
-    if self._port and self._port.is_open:
-      self._port.close()
+    """Close the port once no exchange is using it (queued requests dropped)."""
+    with self._queue.mutex:
+      self._queue.queue.clear()
+    self._cancel.set()
+    with self.io_lock:
+      if self._port and self._port.is_open:
+        self._port.close()
       self._port = None
+    self._cancel.clear()
 
   def queue_command(self, address, command, data=b"",
                     use_long=False, unique_id=None, label=""):
@@ -696,7 +707,8 @@ class HartWorker(QThread):
 
       self.frame_logged.emit("TX", label, frame, 0.0)
       with self.io_lock:
-        raw, latency_ms, _wire = hart_exchange(port, frame, self._timeout)
+        raw, latency_ms, _wire = hart_exchange(port, frame, self._timeout,
+                                               stop_evt=self._cancel)
       self.frame_logged.emit("RX", label, raw, latency_ms)
 
       parsed = parse_response(raw)
@@ -714,7 +726,9 @@ class HartWorker(QThread):
 
   def stop(self):
     self._running = False
+    self._cancel.set()
     self.wait()
+    self._cancel.clear()
 
 
 # --- AUTO-POLL WORKER -------------------------------------------------------
@@ -964,14 +978,24 @@ class ScenarioRunner(QThread):
     self._steps = steps
     self._unique_id = unique_id
     self._poll_addr = poll_addr
-    self._abort = False
+    self._abort_evt = threading.Event()
     self._saved = {}
     self._manual_event = threading.Event()
     self._manual_ok = False
 
+  @property
+  def _abort(self) -> bool:
+    return self._abort_evt.is_set()
+
   def abort(self):
-    self._abort = True
+    """Stop as soon as possible: ends delays and the exchange in flight."""
+    self._abort_evt.set()
     self._manual_event.set()
+
+  def _sleep(self, seconds: float):
+    """Delay that abort() cuts short."""
+    if seconds > 0:
+      self._abort_evt.wait(seconds)
 
   def confirm_manual(self, ok: bool):
     """Called by the GUI when the operator answers a manual step."""
@@ -980,7 +1004,8 @@ class ScenarioRunner(QThread):
 
   def _exchange(self, frame: bytes) -> tuple[bytes, float]:
     with self._io_lock:
-      reply, latency_ms, _wire = hart_exchange(self._port, frame, self.RESPONSE_TIMEOUT_S)
+      reply, latency_ms, _wire = hart_exchange(self._port, frame, self.RESPONSE_TIMEOUT_S,
+                                               stop_evt=self._abort_evt)
     return reply, latency_ms
 
   def _run_manual(self, idx: int, step: dict) -> tuple[bool, str]:
@@ -989,9 +1014,9 @@ class ScenarioRunner(QThread):
     self.manual_prompt.emit(idx, step["manual"])
     self._manual_event.wait()
     if self._abort or not self._manual_ok:
-      self._abort = True
+      self._abort_evt.set()
       return False, "cancelled by operator"
-    time.sleep(step.get("delay_post", 0.0))
+    self._sleep(step.get("delay_post", 0.0))
     return True, "confirmed by operator"
 
   def run(self):
@@ -1023,7 +1048,7 @@ class ScenarioRunner(QThread):
       expect_no_resp    = step.get("expect_no_response", False)
       step_addr = step.get("_addr", self._poll_addr)
 
-      time.sleep(delay_pre)
+      self._sleep(delay_pre)
 
       try:
         data = step.get("data", b"")
@@ -1063,7 +1088,7 @@ class ScenarioRunner(QThread):
           if raw or self._abort:
             break
           if attempt + 1 < attempts:
-            time.sleep(step.get("retry_delay", 0.5))
+            self._sleep(step.get("retry_delay", 0.5))
         self.step_done.emit(idx, label, frame, raw, latency_ms)
 
         parsed = parse_response(raw)
@@ -1086,7 +1111,7 @@ class ScenarioRunner(QThread):
         fail_count += not ok
         self.step_result.emit(idx, ok, reason)
 
-        time.sleep(delay_post)
+        self._sleep(delay_post)
 
       except Exception as e:
         self.step_error.emit(idx, label, str(e))
@@ -1659,6 +1684,7 @@ class HartMasterSim(QMainWindow):
 
   def _do_disconnect(self):
     self._stop_autopoll()
+    self._stop_scenario_run()
     self._worker.disconnect_port()
     self._connected = False
     self._btn_connect.setEnabled(True)
@@ -2526,6 +2552,13 @@ class HartMasterSim(QMainWindow):
   def _advance_run_all(self):
     if self._run_all_queue is None:   # aborted while waiting for the next scenario
       return
+    if not self._port_ready():
+      # Port gone between two scenarios: end the batch as aborted
+      self._run_all_queue = None
+      self._run_all_active = False
+      self._set_run_buttons(False)
+      self._log_run_all_results(self._update_run_all_summary(aborted=True))
+      return
     if not self._run_all_queue:
       self._run_all_active = False
       summary = self._update_run_all_summary(final=True)
@@ -2554,6 +2587,9 @@ class HartMasterSim(QMainWindow):
 
   def _on_run_all_step_done(self, ok_count: int, fail_count: int):
     """Called after each scenario of the batch completes."""
+    sender = self.sender()
+    if sender is not None and sender is not self._scenario_runner:
+      return    # a stale runner (aborted earlier) must not count for this batch
     name = self._run_all_current
     self._run_all_current = None
     total_steps = len(getattr(self, "_active_steps", []) or [])
@@ -2587,17 +2623,34 @@ class HartMasterSim(QMainWindow):
     QTimer.singleShot(self.RUN_ALL_GAP_MS, self._advance_run_all)
 
   def _abort_scenario(self):
-    if self._scenario_runner:
-      self._scenario_runner.abort()
-    self._set_run_buttons(False)
-    self._lbl_scenario_summary.setText("Aborted")
+    runner = self._scenario_runner
+    if runner:
+      runner.abort()
     run_all_gap = self._run_all_active and self._run_all_current is None
     self._run_all_queue = None
     self._log_info("═══ SCENARIO ABORTED ═══")
     if run_all_gap:
       # Abort hit in the pause between scenarios: no runner will report back
       self._run_all_active = False
+      self._set_run_buttons(False)
+      self._lbl_scenario_summary.setText("Aborted")
       self._log_run_all_results(self._update_run_all_summary(aborted=True))
+    elif runner is not None and runner.isRunning():
+      # RUN stays locked until the runner reports back (scenario_done):
+      # it may still be in the middle of a step
+      self._btn_scenario_abort.setEnabled(False)
+      self._lbl_scenario_summary.setText("Aborting…")
+    else:
+      self._set_run_buttons(False)
+      self._lbl_scenario_summary.setText("Aborted")
+
+  def _stop_scenario_run(self, wait_ms: int = 5000):
+    """Abort a running scenario and wait for its thread (disconnect, close)."""
+    runner = self._scenario_runner
+    if self._run_all_active or (runner is not None and runner.isRunning()):
+      self._abort_scenario()
+    if runner is not None and runner.isRunning():
+      runner.wait(wait_ms)
 
   def _on_scenario_step_start(self, idx: int, label: str, note: str):
     if idx > 0:
@@ -2758,6 +2811,7 @@ class HartMasterSim(QMainWindow):
 
   def closeEvent(self, event):
     self._stop_autopoll()
+    self._stop_scenario_run()
     self._worker.stop()
     self._worker.disconnect_port()
     event.accept()

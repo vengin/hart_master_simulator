@@ -25,9 +25,13 @@ from fake_slave import FakeSlave, UNIQUE_ADDR  # noqa: E402
 # The QApplication is created in conftest.py
 
 
+_REAL_RUNNER_SLEEP = sim.ScenarioRunner.__dict__.get("_sleep")
+
+
 @pytest.fixture(autouse=True)
 def no_delays(monkeypatch):
   monkeypatch.setattr(sim.time, "sleep", lambda s: None)
+  monkeypatch.setattr(sim.ScenarioRunner, "_sleep", lambda self, s: None, raising=False)
   monkeypatch.setattr(sim.ScenarioRunner, "RESPONSE_TIMEOUT_S", 0.005)
 
 
@@ -414,3 +418,27 @@ def test_worker_exchange_holds_the_shared_io_lock():
   worker._port, worker._preambles, worker._master_type, worker._timeout = slave, 5, "primary", 0.01
   worker._process((0, 0, b"", False, None, "Cmd0"))
   assert slave.locked_on_write == [True]
+
+
+# ---------------------------------------------------------------------------
+# Abort
+# ---------------------------------------------------------------------------
+
+def test_runner_sleep_returns_at_once_after_abort():
+  import time as _t
+  runner = sim.ScenarioRunner(port=FakeSlave(), steps=[], unique_id=None, poll_addr=0)
+  runner.abort()
+  t0 = _t.perf_counter()
+  _REAL_RUNNER_SLEEP(runner, 5.0)
+  assert _t.perf_counter() - t0 < 0.5
+
+
+def test_exchange_stops_waiting_when_stop_event_is_set():
+  import threading
+  import time as _t
+  silent = FakeSlave(poll_addr=7)               # never answers address 0
+  stop = threading.Event()
+  stop.set()
+  t0 = _t.perf_counter()
+  reply, _lat, _raw = sim.hart_exchange(silent, sim.build_short_frame(0, 0), 5.0, stop_evt=stop)
+  assert reply == b"" and _t.perf_counter() - t0 < 0.5

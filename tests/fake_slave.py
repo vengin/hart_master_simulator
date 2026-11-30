@@ -86,6 +86,21 @@ def _xor(data):
   return cs
 
 
+def make_gated(slave):
+  """Hold the first write until slave.gate is set; slave.entered is set when a
+  write is waiting at the gate (lets a test act while a step is in flight)."""
+  import threading
+  slave.gate, slave.entered = threading.Event(), threading.Event()
+  orig = slave.write
+
+  def write(frame):
+    slave.entered.set()
+    slave.gate.wait(10)
+    return orig(frame)
+  slave.write = write
+  return slave
+
+
 class FakeSlave:
   def __init__(self, faults=(), poll_addr=0, echo=False, write_protect=False):
     """echo: emulate a half-duplex modem that echoes the request on RX
@@ -161,7 +176,12 @@ class FakeSlave:
   def flush(self):
     pass
 
+  def close(self):
+    self.is_open = False
+
   def write(self, frame):
+    if getattr(self, "is_open", True) is False:
+      raise IOError("Attempting to use a port that is not open")
     frame = bytes(frame)
     if self.echo:
       self.rx_buf += frame if self.echo is True else b"\xff\xff" + frame.lstrip(b"\xff")

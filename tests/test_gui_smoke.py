@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 import hart_master_simulator as sim  # noqa: E402
 from scenarios import SCENARIOS  # noqa: E402
-from fake_slave import FakeSlave, UNIQUE_ADDR  # noqa: E402
+from fake_slave import FakeSlave, UNIQUE_ADDR, make_gated  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -27,6 +27,7 @@ def app():
 @pytest.fixture
 def window(app, monkeypatch, tmp_path):
   monkeypatch.setattr(sim.time, "sleep", lambda s: None)
+  monkeypatch.setattr(sim.ScenarioRunner, "_sleep", lambda self, s: None, raising=False)
   monkeypatch.setattr(sim.HartMasterSim, "SETTINGS_PATH", str(tmp_path / "settings.json"))
   monkeypatch.setattr(sim.ScenarioRunner, "RESPONSE_TIMEOUT_S", 0.005)
   w = sim.HartMasterSim()
@@ -227,3 +228,71 @@ def test_run_stops_auto_poll(app, window):
     assert window._auto_poller is None
   finally:
     window._stop_autopoll()        # a still-running QThread would abort pytest
+
+
+def _start_gated_run(app, w, monkeypatch):
+  """Start RUN SELECTED (scenario 11) and return once its first frame is held
+  at the slave's gate, i.e. the runner thread is in the middle of a step."""
+  monkeypatch.setattr(sim.HartMasterSim, "RUN_ALL_GAP_MS", 0)
+  slave = make_gated(FakeSlave())
+  slave.is_open = True
+  w._worker._port = slave
+  w._connected = True
+  name = next(n for n in SCENARIOS if n.startswith("11 - "))
+  w._set_all_scenarios_checked(False)
+  w._scn_list.item(w._scn_rows[name], 0).setCheckState(sim.Qt.Checked)
+  w._run_selected_scenarios()
+  assert slave.entered.wait(5)
+  return slave
+
+
+def _wait_run_finished(app, w, timeout=20):
+  deadline = time.time() + timeout
+  while w._run_active():
+    app.processEvents()
+    assert time.time() < deadline, "run did not finish"
+  app.processEvents()
+
+
+def test_abort_keeps_run_locked_until_runner_has_stopped(app, window, monkeypatch):
+  slave = _start_gated_run(app, window, monkeypatch)
+  try:
+    window._abort_scenario()
+    assert not window._btn_scenario_run.isEnabled()    # runner still in its step
+    assert not window._btn_scenario_run_all.isEnabled()
+  finally:
+    slave.gate.set()
+  _wait_run_finished(app, window)
+  assert window._btn_scenario_run.isEnabled()
+  assert window._lbl_scenario_summary.text() == "Aborted"
+
+
+def test_disconnect_during_run_stops_runner_before_closing_port(app, window, monkeypatch):
+  import threading
+  slave = _start_gated_run(app, window, monkeypatch)
+  threading.Timer(0.3, slave.gate.set).start()
+  window._do_disconnect()
+  assert not window._scenario_runner.isRunning()
+  _wait_run_finished(app, window)
+  assert "IO error" not in window._scenario_hints.toPlainText()
+  assert window._btn_scenario_run.isEnabled()
+
+
+def test_closing_window_stops_running_scenario(app, window, monkeypatch):
+  import threading
+  slave = _start_gated_run(app, window, monkeypatch)
+  threading.Timer(0.3, slave.gate.set).start()
+  runner = window._scenario_runner
+  window.close()
+  assert not runner.isRunning()
+
+
+def test_stale_runner_report_is_ignored(app, window):
+  old = sim.ScenarioRunner(port=FakeSlave(), steps=[], unique_id=None, poll_addr=0)
+  old.scenario_done.connect(window._on_run_all_step_done)
+  window._scenario_runner = sim.ScenarioRunner(port=FakeSlave(), steps=[], unique_id=None,
+                                               poll_addr=0)
+  window._run_all_active, window._run_all_queue = True, []
+  window._run_all_current = next(iter(SCENARIOS))
+  old.scenario_done.emit(1, 0)
+  assert window._run_all_ok == 0 and window._run_all_results == []
