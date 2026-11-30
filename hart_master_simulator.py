@@ -50,6 +50,9 @@ ADDR_PRIMARY_MASTER_BIT = 0x80  # 1 = primary master, 0 = secondary master
 ADDR_BURST_BIT          = 0x40  # set by a slave in burst mode (responses only)
 ADDR_MASK               = 0x3F  # short polling address 0-63 / 6 LSBs of long addr
 
+# The byte count is a single byte
+MAX_DATA_BYTES = 255
+
 # Long frame Broadcast Address (38 zero bits): only C11/C21 may use it
 BROADCAST_UNIQUE_ID = bytes(5)
 
@@ -1731,6 +1734,11 @@ class HartMasterSim(QMainWindow):
 
     self._spin_custom_cmd.valueChanged.connect(self._update_frame_preview)
     self._le_custom_data.textChanged.connect(self._update_frame_preview)
+    # ... and every setting on the left that changes the frame
+    for sig in (self._spin_addr.valueChanged, self._cb_addr_mode.currentIndexChanged,
+                self._le_unique_id.textChanged, self._spin_preambles.valueChanged,
+                self._cb_master.currentIndexChanged):
+      sig.connect(self._update_frame_preview)
 
     btn_row = QHBoxLayout()
     btn_send = QPushButton("▶  SEND CUSTOM FRAME")
@@ -1907,10 +1915,15 @@ class HartMasterSim(QMainWindow):
     """Custom Frame data bytes, or None (logged) if the hex text is invalid."""
     data_text = self._le_custom_data.text().strip()
     try:
-      return bytes.fromhex(data_text.replace(" ", "")) if data_text else b""
+      data = bytes.fromhex(data_text.replace(" ", "")) if data_text else b""
     except ValueError:
       self._log_info("Invalid hex data - check your input")
       return None
+    if len(data) > MAX_DATA_BYTES:
+      self._log_info(f"Too many data bytes ({len(data)}): the byte count is one byte, "
+                     f"max {MAX_DATA_BYTES}")
+      return None
+    return data
 
   def _send_custom(self):
     cmd = self._spin_custom_cmd.value()
@@ -1928,18 +1941,30 @@ class HartMasterSim(QMainWindow):
     self._log_info("Injecting BAD CHECKSUM frame - testing slave error response")
     self._send_command(cmd, data, f"BAD CHECKSUM CMD {cmd}", corrupt_cs=True)
 
-  def _update_frame_preview(self):
+  def _update_frame_preview(self, *_):
+    """The frame SEND CUSTOM FRAME would send: address mode, unique ID, master
+    type and preambles as set on the left."""
     cmd = self._spin_custom_cmd.value()
     data_text = self._le_custom_data.text().strip()
     try:
       data = bytes.fromhex(data_text.replace(" ", "")) if data_text else b""
-      frame = build_short_frame(self._spin_addr.value(), cmd, data,
-                                self._spin_preambles.value())
+    except ValueError:
+      self._lbl_frame_preview.setText("Frame preview: (invalid hex data)")
+      return
+    if len(data) > MAX_DATA_BYTES:
       self._lbl_frame_preview.setText(
-        "Frame:  " + " ".join(f"{b:02X}" for b in frame)
-      )
-    except Exception:
-      self._lbl_frame_preview.setText("Frame preview: (invalid data)")
+        f"Frame preview: (too many data bytes: {len(data)}, max {MAX_DATA_BYTES})")
+      return
+    master, pre = self._master_type(), self._spin_preambles.value()
+    if self._cb_addr_mode.currentIndex() == 1:
+      uid = self._get_unique_id()
+      if uid is None:
+        self._lbl_frame_preview.setText("Frame preview: (long address mode - no valid unique ID)")
+        return
+      frame = build_long_frame(uid, cmd, data, pre, master)
+    else:
+      frame = build_short_frame(self._spin_addr.value(), cmd, data, pre, master)
+    self._lbl_frame_preview.setText("Frame:  " + " ".join(f"{b:02X}" for b in frame))
 
   def _start_autopoll(self):
     if not self._can_send():

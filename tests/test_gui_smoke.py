@@ -525,3 +525,22 @@ def test_timing_rows_sorted_numerically_and_slow_replies_flagged(app, window):
   assert t.item(1, 3).foreground().color() != orange
   texts = [l.text() for l in window.findChildren(QLabel)]
   assert any("28 character times" in s and "257 ms" in s for s in texts)
+
+
+def test_custom_frame_preview_follows_address_mode_master_and_preambles(app, window):
+  window._spin_custom_cmd.setValue(1)
+  window._cb_addr_mode.setCurrentIndex(1)
+  window._le_unique_id.setText(UNIQUE_ADDR.hex(" "))
+  window._cb_master.setCurrentIndex(1)
+  window._spin_preambles.setValue(7)
+  expected = sim.build_long_frame(UNIQUE_ADDR, 1, b"", 7, "secondary")
+  assert window._lbl_frame_preview.text() == "Frame:  " + expected.hex(" ").upper()
+
+
+def test_custom_frame_refuses_more_than_255_data_bytes(app, window):
+  _stopped_worker_window(window)
+  window._cb_addr_mode.setCurrentIndex(0)
+  window._le_custom_data.setText("00 " * 256)
+  window._send_custom()
+  assert window._worker._queue.empty()
+  assert "255" in window._lbl_frame_preview.text()
