@@ -1294,6 +1294,7 @@ class HartMasterSim(QMainWindow):
     self._auto_seq = 0          # auto-poll transaction counter
     self._log_band = None       # background of the transaction being logged
     self._scenario_runner = None
+    self._scn_step_view = {}    # scenario name -> results of its last run (step table)
     self._run_all_queue = []
     self._run_all_total = 0
     self._run_all_ok = 0
@@ -2604,6 +2605,33 @@ class HartMasterSim(QMainWindow):
     self._lbl_scenario_summary.setText(f"{len(steps)} steps")
     self._lbl_scenario_summary.setStyleSheet("")
     self._scenario_hints.clear()
+    # Results of this scenario's last run (shown again when its row is clicked)
+    view = self._scn_step_view.get(name)
+    if view:
+      for (idx, col), (text, color, tip) in view["cells"].items():
+        self._paint_step_cell(idx, col, text, color, tip)
+      self._scenario_progress.setValue(view["progress"])
+      if view["summary"]:
+        self._lbl_scenario_summary.setText(view["summary"][0])
+        self._lbl_scenario_summary.setStyleSheet(view["summary"][1])
+      self._scenario_hints.setPlainText(view["hints"])
+
+  def _paint_step_cell(self, idx: int, col: int, text: str, color: str, tip: str = ""):
+    item = self._scenario_table.item(idx, col)
+    if item is None:
+      item = QTableWidgetItem()
+      self._scenario_table.setItem(idx, col, item)
+    item.setText(text)
+    item.setForeground(QColor(color))
+    item.setToolTip(tip)
+
+  def _set_step_cell(self, idx: int, col: int, text: str, color: str, tip: str = ""):
+    """Show a result/latency cell of the running scenario and remember it."""
+    self._paint_step_cell(idx, col, text, color, tip)
+    view = self._scn_step_view.get(getattr(self, "_active_scn_name", None))
+    if view is not None:
+      view["cells"][(idx, col)] = (text, color, tip)
+      view["progress"] = max(view["progress"], idx + 1)
 
   @staticmethod
   def _split_scn_name(name: str):
@@ -2634,7 +2662,9 @@ class HartMasterSim(QMainWindow):
 
   def _start_runner(self, name: str, steps: list, done_slot):
     """Create and start a ScenarioRunner for one scenario of the batch."""
+    self._scn_step_view.pop(name, None)          # results of an older run
     self._show_scenario(name)
+    self._scn_step_view[name] = {"cells": {}, "progress": 0, "summary": None, "hints": ""}
     row = self._scn_rows.get(name)
     if row is not None:
       self._scn_list.blockSignals(True)
@@ -2878,10 +2908,7 @@ class HartMasterSim(QMainWindow):
       cursor = self._scenario_hints.textCursor()
       cursor.movePosition(QTextCursor.End)
       self._scenario_hints.setTextCursor(cursor)
-    item = self._scenario_table.item(idx, 2)
-    if item:
-      item.setText("⏳ running")
-      item.setForeground(QColor("#fbbf24"))
+    self._set_step_cell(idx, 2, "⏳ running", "#fbbf24")
 
   def _active_step(self, idx: int) -> dict:
     steps = getattr(self, "_active_steps", None) or []
@@ -2907,12 +2934,7 @@ class HartMasterSim(QMainWindow):
     self._log_frame("TX", label, tx, 0.0)
     self._log_frame("RX", label, rx, latency_ms, expected_silence=expected_silence)
 
-    lat_item = self._scenario_table.item(idx, 3)
-    if not lat_item:
-      lat_item = QTableWidgetItem()
-      self._scenario_table.setItem(idx, 3, lat_item)
-    lat_item.setText(f"{latency_ms:.0f} ms" if rx else "timeout")
-    lat_item.setForeground(QColor("#e2e8f0"))
+    self._set_step_cell(idx, 3, f"{latency_ms:.0f} ms" if rx else "timeout", "#e2e8f0")
 
     parsed = parse_response(rx)
 
@@ -2968,13 +2990,7 @@ class HartMasterSim(QMainWindow):
     self._log_info(f"     Result: {'PASS' if ok else 'FAIL'} - {reason}",
                    color=LOG_RX_OK_COLOR if ok else LOG_RX_ERR_COLOR)
 
-    result_item = self._scenario_table.item(idx, 2)
-    if not result_item:
-      result_item = QTableWidgetItem()
-      self._scenario_table.setItem(idx, 2, result_item)
-    result_item.setText(result_text)
-    result_item.setToolTip(reason)
-    result_item.setForeground(QColor(result_color))
+    self._set_step_cell(idx, 2, result_text, result_color, reason)
 
   def _on_scenario_uid_learned(self, uid: bytes):
     self._unique_id = uid
@@ -2999,10 +3015,7 @@ class HartMasterSim(QMainWindow):
 
   def _on_scenario_step_error(self, idx: int, label: str, msg: str):
     self._scenario_progress.setValue(idx + 1)
-    result_item = self._scenario_table.item(idx, 2)
-    if result_item:
-      result_item.setText(f"✗ ERR")
-      result_item.setForeground(QColor("#f87171"))
+    self._set_step_cell(idx, 2, "✗ ERR", "#f87171", msg)
     self._log_info(f"  Step {idx+1} IO error: {msg}", color=LOG_RX_ERR_COLOR)
     self._scenario_hints.append(f"  ⚠ Step {idx+1} IO error: {msg}\n")
 
@@ -3013,6 +3026,10 @@ class HartMasterSim(QMainWindow):
     self._lbl_scenario_summary.setText(summary)
     color = "#4ade80" if fail_count == 0 else ("#fbbf24" if ok_count > 0 else "#f87171")
     self._lbl_scenario_summary.setStyleSheet(f"color: {color}; font-weight: bold;")
+    view = self._scn_step_view.get(getattr(self, "_active_scn_name", None))
+    if view is not None:
+      view["summary"] = (summary, f"color: {color}; font-weight: bold;")
+      view["hints"] = self._scenario_hints.toPlainText()
     num, _ = self._split_scn_name(getattr(self, "_active_scn_name", "") or "")
     self._log_info(f"═══ SCENARIO {num + ' ' if num else ''}DONE: {summary} ═══")
 

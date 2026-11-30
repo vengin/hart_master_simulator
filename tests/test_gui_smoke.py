@@ -552,3 +552,22 @@ def test_window_fits_a_small_laptop_screen(app, window):
   timing, scenarios = window._tabs.widget(5), window._tabs.widget(1)
   assert window._tabs.tabText(5).startswith("Timing")
   assert timing.minimumSizeHint().width() <= scenarios.minimumSizeHint().width()
+
+
+def test_finished_scenario_keeps_its_step_results_when_shown_again(app, window, monkeypatch):
+  monkeypatch.setattr(sim.HartMasterSim, "RUN_ALL_GAP_MS", 0)
+  first, second = (next(n for n in SCENARIOS if n.startswith(p + " - ")) for p in ("10", "11"))
+  slave = FakeSlave()
+  slave.is_open = True
+  window._worker._port = slave
+  window._connected = True
+  window._set_all_scenarios_checked(False)
+  for n in (first, second):
+    window._scn_list.item(window._scn_rows[n], 0).setCheckState(sim.Qt.Checked)
+  window._run_selected_scenarios()
+  _wait_run_finished(app, window)
+  window._show_scenario(first)                 # what clicking its row does
+  n = len(SCENARIOS[first]["steps"])
+  assert all(window._scenario_table.item(i, 2).text().startswith("✓") for i in range(n))
+  assert all(window._scenario_table.item(i, 3).text().endswith("ms") for i in range(n))
+  assert window._lbl_scenario_summary.text().startswith("Done: %d/%d OK" % (n, n))
