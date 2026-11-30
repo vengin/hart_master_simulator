@@ -1327,9 +1327,11 @@ class HartMasterSim(QMainWindow):
 
     layout.addWidget(QLabel("Master type"), 2, 0)
     self._cb_master = QComboBox()
-    self._cb_master.addItems(["Primary (0x02)", "Secondary (0x01)"])
+    self._cb_master.addItems(["Primary (addr bit 7 = 1)", "Secondary (addr bit 7 = 0)"])
     self._cb_master.setToolTip(
-      "Primary master: delimiter 0x02\nSecondary master: delimiter 0x01")
+      "The master type is bit 7 of the (first) address byte:\n"
+      "1 = primary master, 0 = secondary master.\n"
+      "The delimiter is 0x02 (short) / 0x82 (long frame) for both.")
     layout.addWidget(self._cb_master, 2, 1, 1, 2)
 
     layout.addWidget(QLabel("Timeout (s)"), 3, 0)

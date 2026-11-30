@@ -318,3 +318,10 @@ def test_scenario_steps_use_gui_timeout(app, window):
   name = next(n for n in SCENARIOS if n.startswith("10 - "))
   _run_in_gui(app, window, name, FakeSlave())
   assert window._scenario_runner._timeout == 1.5
+
+
+def test_master_type_labels_describe_address_bit(app, window):
+  texts = [window._cb_master.itemText(i) for i in range(window._cb_master.count())]
+  assert texts[0].startswith("Primary") and texts[1].startswith("Secondary")
+  assert all("bit 7" in t and "0x0" not in t for t in texts)
+  assert "delimiter 0x01" not in window._cb_master.toolTip()
