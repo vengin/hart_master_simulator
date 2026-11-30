@@ -192,3 +192,38 @@ def test_main_starts_from_another_directory(monkeypatch, tmp_path):
   monkeypatch.setattr(sim, "HartMasterSim", FakeWin)
   monkeypatch.setattr(sim.sys, "exit", lambda code=0: None)
   sim.main()
+
+
+def test_manual_commands_refused_while_scenario_runs(app, window):
+  slave = FakeSlave()
+  slave.is_open = True
+  window._worker._port = slave
+  window._connected = True
+  window._run_all_active = True
+  window._send_command(0, b"", "Cmd0")
+  assert window._worker._queue.empty()
+
+
+def test_run_locks_settings_and_manual_panels(app, window):
+  widgets = [window._spin_addr, window._cb_addr_mode, window._spin_preambles,
+             window._cb_master, window._spin_timeout, window._cb_port,
+             window._btn_poll_start, window._spin_custom_cmd, window._cp_inputs[33]]
+  window._set_run_buttons(True)
+  assert not any(wd.isEnabled() for wd in widgets)
+  window._set_run_buttons(False)
+  assert all(wd.isEnabled() for wd in widgets)
+
+
+def test_run_stops_auto_poll(app, window):
+  slave = FakeSlave()
+  slave.is_open = True
+  window._worker._port = slave
+  window._connected = True
+  window._start_autopoll()
+  assert window._auto_poller is not None
+  name = next(n for n in SCENARIOS if n.startswith("10 - "))
+  try:
+    _run_in_gui(app, window, name, slave)
+    assert window._auto_poller is None
+  finally:
+    window._stop_autopoll()        # a still-running QThread would abort pytest

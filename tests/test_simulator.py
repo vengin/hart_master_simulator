@@ -379,3 +379,38 @@ def test_scenario_detects_defect(prefix, fault):
   ok, fail, results = run_scenario(scenario(prefix), slave,
                                    on_manual=lambda s: s.reset(power_cycle=True))
   assert fail > 0, f"scenario {prefix} did not detect '{fault}'"
+
+
+# ---------------------------------------------------------------------------
+# Serial port shared by the worker and the scenario runner
+# ---------------------------------------------------------------------------
+
+class LockCheckingSlave(FakeSlave):
+  """Records whether the shared I/O lock was held for every write."""
+  def __init__(self, lock, **kw):
+    super().__init__(**kw)
+    self.lock, self.locked_on_write = lock, []
+
+  def write(self, frame):
+    self.locked_on_write.append(self.lock.locked())
+    return super().write(frame)
+
+
+def test_runner_exchanges_hold_the_shared_io_lock():
+  import threading
+  lock = threading.Lock()
+  slave = LockCheckingSlave(lock)
+  steps = list(SCENARIOS[scenario("10")]["steps"])
+  runner = sim.ScenarioRunner(port=slave, steps=steps, unique_id=None, poll_addr=0,
+                              io_lock=lock)
+  runner.run()
+  assert slave.locked_on_write and all(slave.locked_on_write)
+
+
+def test_worker_exchange_holds_the_shared_io_lock():
+  worker = sim.HartWorker()
+  slave = LockCheckingSlave(worker.io_lock)
+  slave.is_open = True
+  worker._port, worker._preambles, worker._master_type, worker._timeout = slave, 5, "primary", 0.01
+  worker._process((0, 0, b"", False, None, "Cmd0"))
+  assert slave.locked_on_write == [True]

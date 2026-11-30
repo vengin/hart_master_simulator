@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
   QMessageBox, QTableWidget, QTableWidgetItem, QHeaderView, QProgressBar,
   QStyledItemDelegate
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QMutex
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import (QFont, QColor, QPalette, QTextCursor, QFontDatabase,
                          QTextBlockFormat)
 
@@ -619,7 +619,9 @@ class HartWorker(QThread):
     self._port = None
     self._queue = queue.Queue()
     self._running = False
-    self._mutex = QMutex()
+    # Held for every request/response on the port; the ScenarioRunner uses the
+    # same lock, so two threads never talk on the bus at the same time
+    self.io_lock = threading.Lock()
 
   def connect_port(self, port_name: str, preambles: int = 5,
                    master_type: str = "primary", timeout: float = 2.0) -> bool:
@@ -673,37 +675,42 @@ class HartWorker(QThread):
         item = self._queue.get(timeout=0.1)
       except queue.Empty:
         continue
+      self._process(item)
 
-      address, command, data, use_long, unique_id, label = item
-
-      if not self._port or not self._port.is_open:
+  def _process(self, item):
+    """Send one queued request and report the answer (worker thread).
+    Never raises: an exception escaping QThread.run() aborts the process."""
+    address, command, data, use_long, unique_id, label = item
+    try:
+      port = self._port
+      if not port or not port.is_open:
         self.error_occurred.emit("Port not open")
-        continue
+        return
 
-      try:
-        if use_long and unique_id:
-          frame = build_long_frame(unique_id, command, data,
-                                   self._preambles, self._master_type)
-        else:
-          frame = build_short_frame(address, command, data,
-                                    self._preambles, self._master_type)
+      if use_long and unique_id:
+        frame = build_long_frame(unique_id, command, data,
+                                 self._preambles, self._master_type)
+      else:
+        frame = build_short_frame(address, command, data,
+                                  self._preambles, self._master_type)
 
-        self.frame_logged.emit("TX", label, frame, 0.0)
-        raw, latency_ms, _wire = hart_exchange(self._port, frame, self._timeout)
-        self.frame_logged.emit("RX", label, raw, latency_ms)
+      self.frame_logged.emit("TX", label, frame, 0.0)
+      with self.io_lock:
+        raw, latency_ms, _wire = hart_exchange(port, frame, self._timeout)
+      self.frame_logged.emit("RX", label, raw, latency_ms)
 
-        parsed = parse_response(raw)
-        if parsed:
-          parsed["_command"] = command
-          parsed["_label"] = label
-          parsed["_latency_ms"] = latency_ms
-          decoded = decode_response(command, parsed.get("payload", b""))
-          if decoded:
-            parsed["_decoded"] = decoded
-        self.response_ready.emit(parsed or {"error": "No response", "_label": label})
+      parsed = parse_response(raw)
+      if parsed:
+        parsed["_command"] = command
+        parsed["_label"] = label
+        parsed["_latency_ms"] = latency_ms
+        decoded = decode_response(command, parsed.get("payload", b""))
+        if decoded:
+          parsed["_decoded"] = decoded
+      self.response_ready.emit(parsed or {"error": "No response", "_label": label})
 
-      except Exception as e:
-        self.error_occurred.emit(f"IO error: {e}")
+    except Exception as e:
+      self.error_occurred.emit(f"IO error: {e}")
 
   def stop(self):
     self._running = False
@@ -949,9 +956,10 @@ class ScenarioRunner(QThread):
   RESPONSE_TIMEOUT_S = 2.0
 
   def __init__(self, port: serial.Serial, steps: list, unique_id: bytes | None,
-               poll_addr: int, preambles: int = 5):
+               poll_addr: int, preambles: int = 5, io_lock=None):
     super().__init__()
     self._port = port
+    self._io_lock = io_lock or threading.Lock()   # shared with HartWorker
     self._preambles = preambles   # used by steps without an explicit "preambles"
     self._steps = steps
     self._unique_id = unique_id
@@ -971,7 +979,8 @@ class ScenarioRunner(QThread):
     self._manual_event.set()
 
   def _exchange(self, frame: bytes) -> tuple[bytes, float]:
-    reply, latency_ms, _wire = hart_exchange(self._port, frame, self.RESPONSE_TIMEOUT_S)
+    with self._io_lock:
+      reply, latency_ms, _wire = hart_exchange(self._port, frame, self.RESPONSE_TIMEOUT_S)
     return reply, latency_ms
 
   def _run_manual(self, idx: int, step: dict) -> tuple[bool, str]:
@@ -1223,6 +1232,14 @@ class HartMasterSim(QMainWindow):
     splitter.setStretchFactor(0, 0)
     splitter.setStretchFactor(1, 1)
 
+    # Disabled while a scenario runs: it owns the port and the device state,
+    # and captured these settings when it started
+    self._run_locked_widgets = [
+      self._cb_port, self._btn_refresh, self._spin_preambles, self._cb_master,
+      self._spin_timeout, self._grp_address, self._grp_commands,
+      self._grp_autopoll, self._cp_tab, self._custom_tab,
+    ]
+
   def _build_connection_panel(self):
     grp = QGroupBox("CONNECTION")
     layout = QGridLayout(grp)
@@ -1238,6 +1255,7 @@ class HartMasterSim(QMainWindow):
     btn_refresh.setToolTip("Refresh ports")
     btn_refresh.clicked.connect(self._refresh_ports)
     layout.addWidget(btn_refresh, 0, 2)
+    self._btn_refresh = btn_refresh
 
     layout.addWidget(QLabel("Preambles"), 1, 0)
     self._spin_preambles = QSpinBox()
@@ -1285,6 +1303,7 @@ class HartMasterSim(QMainWindow):
 
   def _build_address_panel(self):
     grp = QGroupBox("DEVICE ADDRESS")
+    self._grp_address = grp
     layout = QGridLayout(grp)
     layout.setSpacing(4)
 
@@ -1315,6 +1334,7 @@ class HartMasterSim(QMainWindow):
 
   def _build_commands_panel(self):
     grp = QGroupBox("UNIVERSAL COMMANDS")
+    self._grp_commands = grp
     layout = QVBoxLayout(grp)
     layout.setSpacing(3)
 
@@ -1363,7 +1383,7 @@ class HartMasterSim(QMainWindow):
       "Enter Tag (up to 8 chars, Packed ASCII, uppercase):",
       text="TAG1"
     )
-    if not ok:
+    if not ok or not self._can_send():
       return
     tag_data = _encode_packed_ascii(tag_str)
     # Spec: the device's long frame address or the Broadcast Address (the
@@ -1396,6 +1416,7 @@ class HartMasterSim(QMainWindow):
 
   def _build_autopoll_panel(self):
     grp = QGroupBox("AUTO-POLL")
+    self._grp_autopoll = grp
     layout = QGridLayout(grp)
     layout.setSpacing(4)
 
@@ -1486,6 +1507,7 @@ class HartMasterSim(QMainWindow):
     """One row per Common Practice command: button + request data field.
     Sent with the address mode selected on the left (long frame for HART 7)."""
     w = QWidget()
+    self._cp_tab = w
     outer = QVBoxLayout(w)
     outer.setContentsMargins(8, 8, 8, 8)
     outer.addWidget(QLabel("HART 7 Common Practice commands (request data, decimal):"))
@@ -1522,6 +1544,7 @@ class HartMasterSim(QMainWindow):
 
   def _build_custom_tab(self):
     w = QWidget()
+    self._custom_tab = w
     layout = QVBoxLayout(w)
     layout.setContentsMargins(8, 8, 8, 8)
     layout.setSpacing(8)
@@ -1655,9 +1678,23 @@ class HartMasterSim(QMainWindow):
     _set(True)
     QTimer.singleShot(ms, lambda: _set(False))
 
-  def _send_command(self, cmd: int, data: bytes = b"", label: str = ""):
+  def _run_active(self) -> bool:
+    """A scenario batch is running (or its runner thread is still finishing)."""
+    r = self._scenario_runner
+    return self._run_all_active or (r is not None and r.isRunning())
+
+  def _can_send(self) -> bool:
+    """Manual traffic is allowed: connected and no scenario running."""
     if not self._connected:
       self._log_info("Not connected - cannot send")
+      return False
+    if self._run_active():
+      self._log_info("Scenario running - manual commands are disabled until it ends")
+      return False
+    return True
+
+  def _send_command(self, cmd: int, data: bytes = b"", label: str = ""):
+    if not self._can_send():
       return
     use_long = self._cb_addr_mode.currentIndex() == 1
     unique_id = self._get_unique_id() if use_long else None
@@ -1689,7 +1726,7 @@ class HartMasterSim(QMainWindow):
     self._send_command(cmd, data, f"CUSTOM CMD {cmd}")
 
   def _send_bad_checksum(self):
-    if not self._connected:
+    if not self._can_send():
       return
     cmd = self._spin_custom_cmd.value()
     addr = self._spin_addr.value()
@@ -1715,7 +1752,7 @@ class HartMasterSim(QMainWindow):
       self._lbl_frame_preview.setText("Frame preview: (invalid data)")
 
   def _start_autopoll(self):
-    if not self._connected:
+    if not self._can_send():
       return
     cmd_map = [0, 1, 2, 3]
     cmd = cmd_map[self._cb_poll_cmd.currentIndex()]
@@ -2350,6 +2387,8 @@ class HartMasterSim(QMainWindow):
     self._btn_scenario_run.setEnabled(not running)
     self._btn_scenario_run_all.setEnabled(not running)
     self._btn_scenario_abort.setEnabled(running)
+    for wd in self._run_locked_widgets:
+      wd.setEnabled(not running)
 
   # --- running ---
 
@@ -2363,13 +2402,15 @@ class HartMasterSim(QMainWindow):
       self._scn_list.blockSignals(False)
     self._active_steps = list(steps)
     self._active_scn_name = name
+    self._active_poll_addr = self._spin_addr.value()
 
     self._scenario_runner = ScenarioRunner(
       port=self._worker._port,
       steps=self._active_steps,
       unique_id=self._get_unique_id(),
-      poll_addr=self._spin_addr.value(),
+      poll_addr=self._active_poll_addr,
       preambles=self._spin_preambles.value(),
+      io_lock=self._worker.io_lock,
     )
     self._scenario_runner.step_started.connect(self._on_scenario_step_start)
     self._scenario_runner.step_done.connect(self._on_scenario_step_done)
@@ -2410,6 +2451,7 @@ class HartMasterSim(QMainWindow):
     """Run `names` one after another; `skipped` are listed but not run."""
     if not self._port_ready():
       return
+    self._stop_autopoll()               # the run needs the bus to itself
 
     import random
     names = list(names)
@@ -2591,7 +2633,7 @@ class HartMasterSim(QMainWindow):
     step_def = self._active_step(idx)
     expect_no_resp = step_def.get("expect_no_response", False)
     step_addr = step_def.get("_addr", None)
-    addr_mismatch = (step_addr is not None and step_addr != self._spin_addr.value()
+    addr_mismatch = (step_addr is not None and step_addr != self._active_poll_addr
                      and not step_is_strict(step_def))
     expected_silence = expect_no_resp or (addr_mismatch and not rx)
 
@@ -2692,9 +2734,7 @@ class HartMasterSim(QMainWindow):
     self._scenario_hints.append(f"  ⚠ Step {idx+1} IO error: {msg}\n")
 
   def _on_scenario_done(self, ok_count: int, fail_count: int):
-    self._btn_scenario_run.setEnabled(True)
-    self._btn_scenario_run_all.setEnabled(True)
-    self._btn_scenario_abort.setEnabled(False)
+    self._set_run_buttons(False)
     total = ok_count + fail_count
     summary = f"Done: {ok_count}/{total} OK, {fail_count} failed"
     self._lbl_scenario_summary.setText(summary)
