@@ -627,6 +627,14 @@ class HartWorker(QThread):
     # same lock, so two threads never talk on the bus at the same time
     self.io_lock = threading.Lock()
     self._cancel = threading.Event()    # ends an exchange in flight
+    self.set_options()
+
+  def set_options(self, preambles: int = 5, master_type: str = "primary",
+                  timeout: float = 2.0):
+    """Request settings for the next queued commands (may change while connected)."""
+    self._preambles = preambles
+    self._master_type = master_type
+    self._timeout = timeout
 
   def connect_port(self, port_name: str, preambles: int = 5,
                    master_type: str = "primary", timeout: float = 2.0) -> bool:
@@ -639,9 +647,7 @@ class HartWorker(QThread):
         bytesize=HART_BYTESIZE,
         timeout=timeout
       )
-      self._preambles = preambles
-      self._master_type = master_type
-      self._timeout = timeout
+      self.set_options(preambles, master_type, timeout)
       return True
     except Exception as e:
       self.error_occurred.emit(str(e))
@@ -973,9 +979,11 @@ class ScenarioRunner(QThread):
   RESPONSE_TIMEOUT_S = 2.0
 
   def __init__(self, port: serial.Serial, steps: list, unique_id: bytes | None,
-               poll_addr: int, preambles: int = 5, io_lock=None):
+               poll_addr: int, preambles: int = 5, io_lock=None,
+               timeout: float | None = None):
     super().__init__()
     self._port = port
+    self._timeout = timeout or self.RESPONSE_TIMEOUT_S
     self._io_lock = io_lock or threading.Lock()   # shared with HartWorker
     self._preambles = preambles   # used by steps without an explicit "preambles"
     self._steps = steps
@@ -1011,7 +1019,7 @@ class ScenarioRunner(QThread):
 
   def _exchange(self, frame: bytes) -> tuple[bytes, float]:
     with self._io_lock:
-      reply, latency_ms, _wire = hart_exchange(self._port, frame, self.RESPONSE_TIMEOUT_S,
+      reply, latency_ms, _wire = hart_exchange(self._port, frame, self._timeout,
                                                stop_evt=self._stop_evt)
     return reply, latency_ms
 
@@ -1200,6 +1208,7 @@ class HartMasterSim(QMainWindow):
     self._worker.start()
 
     self._connected = False
+    self._connected_port = ""
     self._unique_id = None  # 5-byte long address learned from Cmd0
     self._auto_poller = None
     self._auto_seq = 0          # auto-poll transaction counter
@@ -1328,7 +1337,14 @@ class HartMasterSim(QMainWindow):
     self._spin_timeout.setRange(0.5, 10.0)
     self._spin_timeout.setValue(2.0)
     self._spin_timeout.setSingleStep(0.5)
+    self._spin_timeout.setToolTip(
+      "Response timeout for manual commands, auto-poll and scenario steps")
     layout.addWidget(self._spin_timeout, 3, 1, 1, 2)
+
+    # Changes apply to the next request, also while connected
+    self._spin_preambles.valueChanged.connect(self._apply_link_settings)
+    self._cb_master.currentIndexChanged.connect(self._apply_link_settings)
+    self._spin_timeout.valueChanged.connect(self._apply_link_settings)
 
     btn_row = QHBoxLayout()
     self._btn_connect = QPushButton("CONNECT")
@@ -1682,30 +1698,43 @@ class HartMasterSim(QMainWindow):
     self._spin_addr.setEnabled(not long_mode)
     self._le_unique_id.setEnabled(long_mode)
 
+  def _master_type(self) -> str:
+    return "secondary" if self._cb_master.currentIndex() == 1 else "primary"
+
+  def _apply_link_settings(self, *_):
+    """Preambles / master type / timeout changed: used from the next request on."""
+    self._worker.set_options(self._spin_preambles.value(), self._master_type(),
+                             self._spin_timeout.value())
+    if self._connected:
+      self._show_connected_status()
+
+  def _show_connected_status(self):
+    self._status_bar.showMessage(
+      f"Connected: {self._connected_port}  |  1200 baud 8O1  |  "
+      f"{self._spin_preambles.value()} preambles  |  {self._master_type()} master  |  "
+      f"timeout {self._spin_timeout.value():g} s"
+    )
+
   def _do_connect(self):
     port = self._cb_port.currentText()
     if not port or port == "(no ports)":
       self._log_info("No port selected")
       return
-    master_map = {0: "primary", 1: "secondary"}
-    master_type = master_map[self._cb_master.currentIndex()]
     ok = self._worker.connect_port(
       port,
       preambles=self._spin_preambles.value(),
-      master_type=master_type,
+      master_type=self._master_type(),
       timeout=self._spin_timeout.value()
     )
     if ok:
       self._connected = True
+      self._connected_port = port
       self._btn_connect.setEnabled(False)
       self._btn_disconnect.setEnabled(True)
       self._lbl_conn_status.setText("● ONLINE")
       self._lbl_conn_status.setObjectName("ok")
       self._lbl_conn_status.setStyleSheet("color: #4caf50;")
-      self._status_bar.showMessage(
-        f"Connected: {port}  |  1200 baud 8O1  |  "
-        f"{self._spin_preambles.value()} preambles  |  {master_type} master"
-      )
+      self._show_connected_status()
       self._log_info(f"Connected to {port}")
 
   def _do_disconnect(self):
@@ -2463,6 +2492,7 @@ class HartMasterSim(QMainWindow):
       poll_addr=self._active_poll_addr,
       preambles=self._spin_preambles.value(),
       io_lock=self._worker.io_lock,
+      timeout=self._spin_timeout.value(),
     )
     self._scenario_runner.step_started.connect(self._on_scenario_step_start)
     self._scenario_runner.step_done.connect(self._on_scenario_step_done)

@@ -31,6 +31,10 @@ def window(app, monkeypatch, tmp_path):
   monkeypatch.setattr(sim.HartMasterSim, "SETTINGS_PATH", str(tmp_path / "settings.json"))
   monkeypatch.setattr(sim.ScenarioRunner, "RESPONSE_TIMEOUT_S", 0.005)
   w = sim.HartMasterSim()
+  # Scenario steps use the GUI timeout: keep silent steps fast in the tests
+  w._spin_timeout.setDecimals(3)
+  w._spin_timeout.setMinimum(0.005)
+  w._spin_timeout.setValue(0.005)
   yield w
   w._worker._port = None
   w._worker.stop()
@@ -296,3 +300,21 @@ def test_stale_runner_report_is_ignored(app, window):
   window._run_all_current = next(iter(SCENARIOS))
   old.scenario_done.emit(1, 0)
   assert window._run_all_ok == 0 and window._run_all_results == []
+
+
+def test_link_settings_apply_while_connected(app, window):
+  window._connected = True
+  window._spin_preambles.setValue(9)
+  window._cb_master.setCurrentIndex(1)
+  window._spin_timeout.setValue(3.5)
+  assert (window._worker._preambles, window._worker._master_type,
+          window._worker._timeout) == (9, "secondary", 3.5)
+  msg = window._status_bar.currentMessage()
+  assert "9 preambles" in msg and "secondary master" in msg
+
+
+def test_scenario_steps_use_gui_timeout(app, window):
+  window._spin_timeout.setValue(1.5)
+  name = next(n for n in SCENARIOS if n.startswith("10 - "))
+  _run_in_gui(app, window, name, FakeSlave())
+  assert window._scenario_runner._timeout == 1.5
