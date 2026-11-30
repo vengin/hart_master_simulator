@@ -562,3 +562,23 @@ def test_decode_cmd15_device_information():
           "PV upper range value", "PV lower range value", "PV damping",
           "Write protect", "PV analog channel flags"} <= set(d)
   assert d["PV transfer function"].startswith("0 (Linear)")
+
+
+# ---------------------------------------------------------------------------
+# Command-specific response code text (HART spec tables)
+# ---------------------------------------------------------------------------
+
+def test_response_code_text_is_command_specific():
+  assert sim.response_code_text(9, 14) == "Warning: Dynamic Variables Returned for Device Variables"
+  assert sim.response_code_text(18, 9) == "Invalid Date Code Detected"
+  assert sim.response_code_text(38, 9) == "Configuration Change Counter Mismatch"
+  assert sim.response_code_text(1, 64) == "Command not implemented"      # single meaning
+  assert sim.response_code_text(1, 9) == "Response code 9 (undefined for Cmd1)"
+  assert sim.response_code_text(130, 5) == "Too few data bytes received"  # device-specific cmd
+
+
+def test_parse_response_and_evaluate_step_use_command_specific_text():
+  raw, p = _resp(cmd=9, rc=14)
+  assert p["status_text"] == "Warning: Dynamic Variables Returned for Device Variables"
+  ok, reason = ev({"cmd": 9, "expect_rc": 0}, raw, p)
+  assert not ok and "Dynamic Variables Returned" in reason

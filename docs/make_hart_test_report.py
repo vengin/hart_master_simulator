@@ -24,7 +24,7 @@ from docx.shared import Pt
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from hart_codec import decode_packed_ascii                       # noqa: E402
-from hart_master_simulator import (UNIT_CODES, RESPONSE_CODES,   # noqa: E402
+from hart_master_simulator import (UNIT_CODES, response_code_text,   # noqa: E402
                                    DEVICE_STATUS_BITS, KNOWN_MANUFACTURERS_16)
 import scenarios as SCN                                           # noqa: E402
 
@@ -87,14 +87,9 @@ def cmd_class(c):
     return "Invalid (negative test)"
   return "Common Practice"
 
-# Response codes whose meaning depends on the command
-RC_OVERRIDE = {
-  38: {9: "Configuration change counter mismatch"},
-  59: {3: "Passed parameter too large", 4: "Passed parameter too small"},
-}
-
 def rc_text(cmd, rc):
-  return RC_OVERRIDE.get(cmd, {}).get(rc) or RESPONSE_CODES.get(rc, f"Response code {rc}")
+  """Response code meaning for this command (hart_rc.py, from the HART spec)."""
+  return response_code_text(cmd, rc)
 
 DELIMITERS = {
   0x02: "STX, short (polling) address – master to field device",

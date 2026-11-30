@@ -22,6 +22,7 @@ from PyQt5.QtGui import (QFont, QColor, QPalette, QTextCursor, QFontDatabase,
 
 from scenarios import SCENARIOS
 from hart_codec import encode_packed_ascii, decode_packed_ascii
+from hart_rc import CMD_RESPONSE_CODES, SINGLE_DEFINITION
 from hart_cp import (CP_COMMANDS, CP_DECODERS, TRANSFER_FUNCTIONS, encode_cp_request,
                      fmt_float)
 
@@ -125,9 +126,26 @@ RESPONSE_CODES = {
   19: "Device variable index not allowed",
   20: "Invalid extended device status",
   32: "Device busy",
+  33: "Delayed response initiated",
+  34: "Delayed response running",
+  35: "Delayed response dead",
+  36: "Delayed response conflict",
   38: "Tag Mismatch Error",
   64: "Command not implemented",
 }
+
+
+def response_code_text(cmd: int, rc: int) -> str:
+  """Meaning of response code `rc` for command `cmd`: the command's own table
+  (hart_rc.py, from the HART spec) where there is one, else the generic text."""
+  codes = CMD_RESPONSE_CODES.get(cmd)
+  if codes is not None:
+    if rc in codes:
+      return codes[rc]
+    if rc in SINGLE_DEFINITION and rc in RESPONSE_CODES:
+      return RESPONSE_CODES[rc]
+    return f"Response code {rc} (undefined for Cmd{cmd})"
+  return RESPONSE_CODES.get(rc, f"Response code {rc}")
 
 # HART 7: 16-bit Manufacturer ID (C0 bytes 17-18)
 KNOWN_MANUFACTURERS_16 = {
@@ -266,7 +284,7 @@ def parse_response(raw: bytes) -> dict | None:
       comm_errors = [desc for bit, desc in COMM_STATUS_BITS.items() if st1 & bit]
       status_text = "COMM ERROR: " + (", ".join(comm_errors) if comm_errors else "unknown")
     else:
-      status_text = RESPONSE_CODES.get(st1, f"Response code {st1}")
+      status_text = response_code_text(cmd, st1)
 
     dev_flags = [desc for bit, desc in DEVICE_STATUS_BITS.items() if st2 & bit]
 
@@ -945,12 +963,12 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
   if exp_rc is not None:
     allowed = list(exp_rc) if isinstance(exp_rc, (list, tuple)) else [exp_rc]
     if rc not in allowed:
-      return False, f"RC {rc} ({RESPONSE_CODES.get(rc, '?')}), expected {allowed}"
+      return False, f"RC {rc} ({response_code_text(cmd, rc)}), expected {allowed}"
   rej_rc = step.get("reject_rc")
   if rej_rc is not None:
     rejected = list(rej_rc) if isinstance(rej_rc, (list, tuple)) else [rej_rc]
     if rc in rejected:
-      return False, f"RC {rc} ({RESPONSE_CODES.get(rc, '?')}), must not be {rejected}"
+      return False, f"RC {rc} ({response_code_text(cmd, rc)}), must not be {rejected}"
 
   set_mask = step.get("expect_status_set", 0)
   if (st2 & set_mask) != set_mask:
