@@ -805,6 +805,8 @@ LOG_AUTO_BAND_BG = "#14213d"
 #   broadcast            bool         long frame to the Broadcast Address
 #   retries / retry_delay int / float resend while there is no response
 #   manual               str          no frame: ask the operator, wait for OK
+#   restore              bool         teardown step: still runs after ABORT or an
+#                                     operator Cancel (scenarios.RESTORE_FROM)
 #
 # A ref is bytes, a saved name, or (name, start, end) for a slice of it.
 # Steps with any expect_*/save_as key are strict: silence is always a failure.
@@ -965,6 +967,7 @@ class ScenarioRunner(QThread):
   step_error    = pyqtSignal(int, str, str)        # step_idx, label, error_msg
   uid_learned   = pyqtSignal(bytes)                # long address learned from Cmd0
   manual_prompt = pyqtSignal(int, str)             # step_idx, instruction for the operator
+  restoring     = pyqtSignal()                     # aborted: running the restore steps
   scenario_done = pyqtSignal(int, int)             # steps_ok, steps_fail
 
   RESPONSE_TIMEOUT_S = 2.0
@@ -978,24 +981,28 @@ class ScenarioRunner(QThread):
     self._steps = steps
     self._unique_id = unique_id
     self._poll_addr = poll_addr
-    self._abort_evt = threading.Event()
+    self._stop_evt = threading.Event()  # interrupts delays and the exchange in flight
+    self._skip_tests = False            # aborted/cancelled: only restore steps run
+    self._hard_stop = False             # nothing runs any more
     self._saved = {}
     self._manual_event = threading.Event()
     self._manual_ok = False
 
-  @property
-  def _abort(self) -> bool:
-    return self._abort_evt.is_set()
-
-  def abort(self):
-    """Stop as soon as possible: ends delays and the exchange in flight."""
-    self._abort_evt.set()
+  def abort(self, restore: bool = True):
+    """Skip the remaining test steps and interrupt the one in flight.
+    restore=True: the steps marked "restore" (the scenario's teardown) still
+    run, so the device is not left with test values (e.g. polling address 5).
+    restore=False (disconnect, window close): stop at once."""
+    self._skip_tests = True
+    if not restore:
+      self._hard_stop = True
+    self._stop_evt.set()
     self._manual_event.set()
 
   def _sleep(self, seconds: float):
     """Delay that abort() cuts short."""
     if seconds > 0:
-      self._abort_evt.wait(seconds)
+      self._stop_evt.wait(seconds)
 
   def confirm_manual(self, ok: bool):
     """Called by the GUI when the operator answers a manual step."""
@@ -1005,7 +1012,7 @@ class ScenarioRunner(QThread):
   def _exchange(self, frame: bytes) -> tuple[bytes, float]:
     with self._io_lock:
       reply, latency_ms, _wire = hart_exchange(self._port, frame, self.RESPONSE_TIMEOUT_S,
-                                               stop_evt=self._abort_evt)
+                                               stop_evt=self._stop_evt)
     return reply, latency_ms
 
   def _run_manual(self, idx: int, step: dict) -> tuple[bool, str]:
@@ -1013,8 +1020,8 @@ class ScenarioRunner(QThread):
     self._manual_event.clear()
     self.manual_prompt.emit(idx, step["manual"])
     self._manual_event.wait()
-    if self._abort or not self._manual_ok:
-      self._abort_evt.set()
+    if self._skip_tests or not self._manual_ok:
+      self._skip_tests = True           # Cancel: go on with the restore steps only
       return False, "cancelled by operator"
     self._sleep(step.get("delay_post", 0.0))
     return True, "confirmed by operator"
@@ -1023,9 +1030,19 @@ class ScenarioRunner(QThread):
     ok_count = 0
     fail_count = 0
 
+    restoring = False
     for idx, step in enumerate(self._steps):
-      if self._abort:
+      if self._hard_stop:
         break
+      if self._skip_tests:
+        if not step.get("restore"):
+          continue
+        if not restoring:
+          restoring = True
+          self._stop_evt.clear()        # restore steps run with their normal timing
+          if self._hard_stop:           # abort(restore=False) came meanwhile
+            break
+          self.restoring.emit()
 
       label    = step.get("label", f"Step {idx}")
       note     = step.get("note", "")
@@ -1049,6 +1066,10 @@ class ScenarioRunner(QThread):
       step_addr = step.get("_addr", self._poll_addr)
 
       self._sleep(delay_pre)
+      if self._skip_tests and not restoring:
+        fail_count += 1
+        self.step_result.emit(idx, False, "aborted")
+        continue
 
       try:
         data = step.get("data", b"")
@@ -1085,11 +1106,16 @@ class ScenarioRunner(QThread):
         attempts = 1 + (0 if expect_no_resp else step.get("retries", 0))
         for attempt in range(attempts):
           raw, latency_ms = self._exchange(frame)
-          if raw or self._abort:
+          if raw or self._stop_evt.is_set():
             break
           if attempt + 1 < attempts:
             self._sleep(step.get("retry_delay", 0.5))
         self.step_done.emit(idx, label, frame, raw, latency_ms)
+        if self._skip_tests and not restoring:
+          # Interrupted by abort(): the answer (if any) doesn't decide anything
+          fail_count += 1
+          self.step_result.emit(idx, False, "aborted")
+          continue
 
         parsed = parse_response(raw)
         ok, reason = evaluate_step(step, raw, parsed, self._poll_addr, self._saved,
@@ -2444,6 +2470,7 @@ class HartMasterSim(QMainWindow):
     self._scenario_runner.step_error.connect(self._on_scenario_step_error)
     self._scenario_runner.uid_learned.connect(self._on_scenario_uid_learned)
     self._scenario_runner.manual_prompt.connect(self._on_scenario_manual_prompt)
+    self._scenario_runner.restoring.connect(self._on_scenario_restoring)
     self._scenario_runner.scenario_done.connect(done_slot)
 
     self._scenario_progress.setMaximum(len(steps))
@@ -2622,10 +2649,11 @@ class HartMasterSim(QMainWindow):
     # verdict), so it never shows a "running" line without a scenario number
     QTimer.singleShot(self.RUN_ALL_GAP_MS, self._advance_run_all)
 
-  def _abort_scenario(self):
+  def _abort_scenario(self, restore: bool = True):
+    """restore=True (ABORT button): the scenario's restore steps still run."""
     runner = self._scenario_runner
     if runner:
-      runner.abort()
+      runner.abort(restore=restore)
     run_all_gap = self._run_all_active and self._run_all_current is None
     self._run_all_queue = None
     self._log_info("═══ SCENARIO ABORTED ═══")
@@ -2648,7 +2676,7 @@ class HartMasterSim(QMainWindow):
     """Abort a running scenario and wait for its thread (disconnect, close)."""
     runner = self._scenario_runner
     if self._run_all_active or (runner is not None and runner.isRunning()):
-      self._abort_scenario()
+      self._abort_scenario(restore=False)
     if runner is not None and runner.isRunning():
       runner.wait(wait_ms)
 
@@ -2768,6 +2796,12 @@ class HartMasterSim(QMainWindow):
     self._le_unique_id.setText(uid_str)
     self._lbl_unique_learned.setText(f"✓ Learned: {uid_str}")
     self._lbl_unique_learned.setStyleSheet("color: #4caf50;")
+
+  def _on_scenario_restoring(self):
+    self._log_info("     Skipping the remaining test steps - restoring the device configuration",
+                   color=LOG_INFO_COLOR)
+    if self._lbl_scenario_summary.text().startswith("Aborting"):
+      self._lbl_scenario_summary.setText("Aborting… (restoring the device configuration)")
 
   def _on_scenario_manual_prompt(self, idx: int, text: str):
     self._log_info(f"     Waiting for operator: {text}")

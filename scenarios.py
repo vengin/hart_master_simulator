@@ -14,7 +14,8 @@
 # Optional checks (see ScenarioRunner / evaluate_step in hart_master_simulator.py):
 #   expect_rc, expect_status_set, expect_status_clear, expect_payload,
 #   expect_payload_one_of, payload_slice, expect_u16, save_as, data_from,
-#   broadcast, retries, retry_delay, manual. A scenario with "manual_only"
+#   broadcast, retries, retry_delay, manual, restore (still runs after ABORT /
+#   operator Cancel, see RESTORE_FROM). A scenario with "manual_only"
 #   needs an operator and is skipped by RUN ALL.
 
 from hart_codec import encode_packed_ascii, encode_date, encode_latin1
@@ -1278,3 +1279,23 @@ SCENARIOS = {
     "steps": _cp_steps()
   },
 }
+
+
+# Teardown of the scenarios that write to the device: from this step on, every
+# step is marked "restore" and still runs after ABORT or an operator Cancel
+# (ScenarioRunner then skips only the remaining test steps), so the device is
+# not left with test values such as polling address 5.
+RESTORE_FROM = {
+  "11": "Cmd17 - restore message",
+  "17": "[Restore] Cmd6 - original polling address",
+  "18": "Cmd17 - restore message",
+  "19": "Cmd6 - restore original loop configuration",
+  "20": "[Restore] Cmd49 - original transducer S/N",
+}
+for _name, _sc in SCENARIOS.items():
+  _first = RESTORE_FROM.get(_name.split(" - ")[0])
+  if _first:
+    _steps = _sc["steps"]
+    _i = next(k for k, st in enumerate(_steps) if st["label"] == _first)
+    for _st in _steps[_i:]:
+      _st["restore"] = True

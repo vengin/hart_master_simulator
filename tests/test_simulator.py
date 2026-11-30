@@ -442,3 +442,62 @@ def test_exchange_stops_waiting_when_stop_event_is_set():
   t0 = _t.perf_counter()
   reply, _lat, _raw = sim.hart_exchange(silent, sim.build_short_frame(0, 0), 5.0, stop_evt=stop)
   assert reply == b"" and _t.perf_counter() - t0 < 0.5
+
+
+# ---------------------------------------------------------------------------
+# Restore steps run even after ABORT / operator Cancel
+# ---------------------------------------------------------------------------
+
+RESTORE_FIRST = {
+  "11": "Cmd17 - restore message",
+  "17": "[Restore] Cmd6 - original polling address",
+  "18": "Cmd17 - restore message",
+  "19": "Cmd6 - restore original loop configuration",
+  "20": "[Restore] Cmd49 - original transducer S/N",
+}
+
+
+@pytest.mark.parametrize("prefix", sorted(RESTORE_FIRST))
+def test_scenario_teardown_is_marked_restore(prefix):
+  steps = SCENARIOS[scenario(prefix)]["steps"]
+  first = next(i for i, st in enumerate(steps) if st["label"] == RESTORE_FIRST[prefix])
+  assert all(st.get("restore") for st in steps[first:])
+  assert not any(st.get("restore") for st in steps[:first])
+
+
+def _run_with_abort(prefix, slave, abort_after_label=None, cancel_manual=False, hard=False):
+  steps = list(SCENARIOS[scenario(prefix)]["steps"])
+  runner = sim.ScenarioRunner(port=slave, steps=steps, unique_id=None, poll_addr=0)
+  ran = []
+
+  def on_result(i, ok, reason):
+    ran.append(steps[i]["label"])
+    if steps[i]["label"] == abort_after_label:
+      runner.abort(restore=not hard)
+  runner.step_result.connect(on_result)
+  runner.manual_prompt.connect(lambda i, t: runner.confirm_manual(not cancel_manual))
+  runner.run()
+  return steps, ran
+
+
+def test_abort_skips_remaining_tests_but_runs_restore_steps():
+  slave = FakeSlave()
+  original = dict(slave.ram)
+  steps, ran = _run_with_abort("11", slave, abort_after_label="Cmd19 - write final assembly number")
+  assert "Cmd12 - read back message" not in ran                 # test steps skipped
+  assert ran[-1] == steps[-1]["label"]                           # teardown ran to the end
+  assert (slave.ram["msg"], slave.ram["fan"]) == (original["msg"], original["fan"])
+
+
+def test_hard_abort_runs_nothing_more():
+  slave = FakeSlave()
+  _steps, ran = _run_with_abort("11", slave, abort_after_label="Cmd19 - write final assembly number",
+                                hard=True)
+  assert ran[-1] == "Cmd19 - write final assembly number"
+
+
+def test_operator_cancel_at_power_cycle_still_restores_polling_address():
+  slave = FakeSlave()
+  steps, ran = _run_with_abort("19", slave, cancel_manual=True)
+  assert slave.ram["poll"] == 0                                  # not stranded at 5
+  assert ran[-1] == steps[-1]["label"]
