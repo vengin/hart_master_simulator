@@ -29,6 +29,7 @@ def window(app, monkeypatch, tmp_path):
   monkeypatch.setattr(sim.time, "sleep", lambda s: None)
   monkeypatch.setattr(sim.ScenarioRunner, "_sleep", lambda self, s: None, raising=False)
   monkeypatch.setattr(sim.HartMasterSim, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+  monkeypatch.setattr(sim, "frame_tx_time_s", lambda frame: 0.0)
   monkeypatch.setattr(sim.ScenarioRunner, "RESPONSE_TIMEOUT_S", 0.005)
   w = sim.HartMasterSim()
   # Scenario steps use the GUI timeout: keep silent steps fast in the tests

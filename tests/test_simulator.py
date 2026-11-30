@@ -10,8 +10,11 @@ Run:  python -m pytest -q tests
 """
 import os
 import sys
+import time
 
 import pytest
+
+_REAL_SLEEP = time.sleep          # the offline tests patch time.sleep away
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -21,6 +24,8 @@ import hart_master_simulator as sim  # noqa: E402
 from hart_codec import encode_packed_ascii, decode_packed_ascii  # noqa: E402
 from scenarios import SCENARIOS  # noqa: E402
 from fake_slave import FakeSlave, UNIQUE_ADDR  # noqa: E402
+
+_REAL_TX_TIME = sim.frame_tx_time_s
 
 # The QApplication is created in conftest.py
 
@@ -32,6 +37,7 @@ _REAL_RUNNER_SLEEP = sim.ScenarioRunner.__dict__.get("_sleep")
 def no_delays(monkeypatch):
   monkeypatch.setattr(sim.time, "sleep", lambda s: None)
   monkeypatch.setattr(sim.ScenarioRunner, "_sleep", lambda self, s: None, raising=False)
+  monkeypatch.setattr(sim, "frame_tx_time_s", lambda frame: 0.0)
   monkeypatch.setattr(sim.ScenarioRunner, "RESPONSE_TIMEOUT_S", 0.005)
 
 
@@ -582,3 +588,52 @@ def test_parse_response_and_evaluate_step_use_command_specific_text():
   assert p["status_text"] == "Warning: Dynamic Variables Returned for Device Variables"
   ok, reason = ev({"cmd": 9, "expect_rc": 0}, raw, p)
   assert not ok and "Dynamic Variables Returned" in reason
+
+
+# ---------------------------------------------------------------------------
+# Latency = end of our transmission -> first reply byte
+# ---------------------------------------------------------------------------
+
+class TimedPort:
+  """The reply becomes readable `latency_s` after the request has left the
+  wire. native=True: write() blocks until the frame is sent (native UART);
+  False: it returns at once (USB adapter buffers the frame)."""
+  is_open = True
+
+  def __init__(self, reply, latency_s, native):
+    self.reply, self.latency_s, self.native = reply, latency_s, native
+    self.t_ready, self.taken = None, False
+
+  def write(self, frame):
+    t0 = time.perf_counter()
+    on_wire = len(frame) * sim.HART_BITS_PER_CHAR / sim.HART_BAUD
+    if self.native:
+      _REAL_SLEEP(on_wire)
+    self.t_ready = t0 + on_wire + self.latency_s
+    return len(frame)
+
+  def flush(self):
+    pass
+
+  def reset_input_buffer(self):
+    pass
+
+  @property
+  def in_waiting(self):
+    ready = self.t_ready is not None and time.perf_counter() >= self.t_ready
+    return len(self.reply) if ready and not self.taken else 0
+
+  def read(self, n):
+    self.taken = True
+    return self.reply
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["usb_adapter", "native_uart"])
+def test_latency_measured_from_end_of_transmission(monkeypatch, native):
+  monkeypatch.setattr(sim.time, "sleep", _REAL_SLEEP)
+  monkeypatch.setattr(sim, "frame_tx_time_s", _REAL_TX_TIME)
+  frame = sim.build_short_frame(0, 1)
+  reply = FakeSlave()._handle(frame)
+  got, latency_ms, _raw = sim.hart_exchange(TimedPort(reply, 0.150, native), frame, 1.0)
+  assert got == reply
+  assert abs(latency_ms - 150) < 20, latency_ms

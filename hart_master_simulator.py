@@ -329,6 +329,11 @@ def extract_reply(raw: bytes, request: bytes) -> bytes:
   return raw if raw.strip(b"\xff") else b""
 
 
+def frame_tx_time_s(frame: bytes) -> float:
+  """Time the frame needs on the wire at 1200 baud, 8O1."""
+  return len(frame) * HART_BITS_PER_CHAR / HART_BAUD
+
+
 def hart_exchange(port, frame: bytes, timeout_s: float,
                   stop_evt: threading.Event | None = None) -> tuple[bytes, float, bytes]:
   """Send `frame`, collect the answer. Returns (reply, latency_ms, raw):
@@ -336,13 +341,16 @@ def hart_exchange(port, frame: bytes, timeout_s: float,
   latency from end of our transmission to the first reply byte.
   Setting `stop_evt` ends the wait for the answer early (abort/disconnect)."""
   port.reset_input_buffer()
+  # The last bit leaves the wire one frame time after the write starts: a USB
+  # adapter's write() returns at once, a native UART's only when (nearly) all
+  # is sent - so time it from the start of the write, not from its return.
+  t_write = time.perf_counter()
   port.write(frame)
   port.flush()
-
-  # Wait for last TX byte to leave the wire, then start latency clock.
-  tx_duration_s = len(frame) * HART_BITS_PER_CHAR / HART_BAUD
-  time.sleep(tx_duration_s)
-  t_tx_end = time.perf_counter()
+  t_tx_end = t_write + frame_tx_time_s(frame)
+  remaining = t_tx_end - time.perf_counter()
+  if remaining > 0:
+    time.sleep(remaining)
 
   raw = b""
   arrivals = []                      # (offset in raw, arrival time) per chunk
@@ -352,8 +360,9 @@ def hart_exchange(port, frame: bytes, timeout_s: float,
       break
     waiting = port.in_waiting
     if waiting:
+      t_seen = time.perf_counter()
       chunk = port.read(waiting)
-      arrivals.append((len(raw), time.perf_counter()))
+      arrivals.append((len(raw), t_seen))
       raw += chunk
       time.sleep(0.02)
     elif extract_reply(raw, frame):
@@ -361,7 +370,7 @@ def hart_exchange(port, frame: bytes, timeout_s: float,
       if not port.in_waiting:
         break
     else:
-      time.sleep(0.02)
+      time.sleep(0.005)              # waiting for the first byte: fine-grained
 
   reply = extract_reply(raw, frame)
   if reply:
