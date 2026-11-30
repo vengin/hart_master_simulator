@@ -509,3 +509,19 @@ def test_port_list_not_rebuilt_while_dropdown_is_open(app, window, monkeypatch):
   _fake_ports(monkeypatch, ["COM3", "COM9"])
   window._refresh_ports()
   assert window._cb_port.count() == 1
+
+
+def test_timing_rows_sorted_numerically_and_slow_replies_flagged(app, window):
+  from PyQt5.QtGui import QColor
+  from PyQt5.QtWidgets import QLabel
+  for cmd, lat in [(11, 50.0), (2, 60.0), (1, 300.0)]:
+    p = _cmd0_reply()
+    p.update(cmd=cmd, _command=cmd, _latency_ms=lat, _decoded=None)
+    window._on_response(p)
+  t = window._timing_table
+  assert [t.item(r, 0).text() for r in range(t.rowCount())] == ["CMD 1", "CMD 2", "CMD 11"]
+  orange = QColor("#ff9800")
+  assert t.item(0, 3).foreground().color() == orange          # 300 ms > STO
+  assert t.item(1, 3).foreground().color() != orange
+  texts = [l.text() for l in window.findChildren(QLabel)]
+  assert any("28 character times" in s and "257 ms" in s for s in texts)

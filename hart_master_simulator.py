@@ -56,6 +56,11 @@ BROADCAST_UNIQUE_ID = bytes(5)
 # Wire time per character: 1 start + 8 data + 1 parity + 1 stop (8O1)
 HART_BITS_PER_CHAR = 11
 
+# Slave time-out (Data Link Layer, STO): a slave must start its reply within
+# 28 character times of the end of the request = 308 bit times = ~257 ms
+HART_STO_CHARS = 28
+HART_STO_MS = HART_STO_CHARS * HART_BITS_PER_CHAR / HART_BAUD * 1000.0
+
 UNIT_CODES = {
   # Pressure
   1: "inH2O @ 68°F", 2: "inHg @ 0°C", 3: "ftH2O @ 68°F", 4: "mmH2O @ 68°F",
@@ -1758,9 +1763,11 @@ class HartMasterSim(QMainWindow):
     self._timing_table.setEditTriggers(QTableWidget.NoEditTriggers)
     layout.addWidget(self._timing_table)
 
-    self._timing_data = {}  # cmd → [latencies]
+    self._timing_data = {}  # command number (int) → [latencies]
 
-    layout.addWidget(QLabel("HART spec: ≥308 ms response window at 1200 baud"))
+    layout.addWidget(QLabel(
+      f"HART slave time-out (STO): the reply must start within {HART_STO_CHARS} character "
+      f"times = {HART_STO_MS:.0f} ms at 1200 baud 8O1; slower values are shown in orange."))
 
     layout.addStretch()
     return w
@@ -2019,10 +2026,7 @@ class HartMasterSim(QMainWindow):
     latency = parsed.get("_latency_ms", 0)
 
     # Update timing stats
-    key = str(cmd)
-    if key not in self._timing_data:
-      self._timing_data[key] = []
-    self._timing_data[key].append(latency)
+    self._timing_data.setdefault(cmd, []).append(latency)
     self._refresh_timing_table()
 
     # Learn unique ID from a valid Cmd0 reply only
@@ -2311,19 +2315,14 @@ class HartMasterSim(QMainWindow):
   def _refresh_timing_table(self):
     self._timing_table.setRowCount(0)
     rows = []
-    for cmd, latencies in sorted(self._timing_data.items()):
-      rows.append((
-        f"CMD {cmd}",
-        f"{latencies[-1]:.0f}",
-        f"{min(latencies):.0f}",
-        f"{max(latencies):.0f}",
-      ))
+    for cmd, latencies in sorted(self._timing_data.items()):     # numeric order
+      rows.append((f"CMD {cmd}", latencies[-1], min(latencies), max(latencies)))
     self._timing_table.setRowCount(len(rows))
-    for i, (cmd, last, mn, mx) in enumerate(rows):
-      for j, val in enumerate((cmd, last, mn, mx)):
-        item = QTableWidgetItem(val)
+    for i, row in enumerate(rows):
+      for j, val in enumerate(row):
+        item = QTableWidgetItem(val if j == 0 else f"{val:.0f}")
         item.setForeground(QColor("#c8cdd3"))
-        if j == 3 and float(mx) > 500:
+        if j > 0 and val > HART_STO_MS:
           item.setForeground(QColor("#ff9800"))
         self._timing_table.setItem(i, j, item)
 
@@ -2855,10 +2854,7 @@ class HartMasterSim(QMainWindow):
     if rx:
       parsed_for_timing = parse_response(rx)
       if parsed_for_timing and parsed_for_timing.get("ok"):
-        key = str(parsed_for_timing.get("cmd", "?"))
-        if key not in self._timing_data:
-          self._timing_data[key] = []
-        self._timing_data[key].append(latency_ms)
+        self._timing_data.setdefault(parsed_for_timing["cmd"], []).append(latency_ms)
         self._refresh_timing_table()
     step_def = self._active_step(idx)
     expect_no_resp = step_def.get("expect_no_response", False)
