@@ -2071,7 +2071,7 @@ class HartMasterSim(QMainWindow):
       lines.append((f"     ⚠ Reply is for Cmd{cmd}, request was Cmd{req}", LOG_RX_ERR_COLOR))
 
     for text, color in lines:
-      self._append_log(text, color)
+      self._append_log(text, color, save=True)
 
     # Fill decode table
     self._populate_decode_table(parsed)
@@ -2085,14 +2085,15 @@ class HartMasterSim(QMainWindow):
                  expected_silence: bool = False):
     if not data:
       if expected_silence:
-        self._append_log(f"  [{direction}] {label} - (no response, expected)", LOG_RX_OK_COLOR)
+        self._append_log(f"  [{direction}] {label} - (no response, expected)", LOG_RX_OK_COLOR,
+                         save=True)
       else:
-        self._append_log(f"  [{direction}] {label} - (no data)", LOG_RX_ERR_COLOR)
+        self._append_log(f"  [{direction}] {label} - (no data)", LOG_RX_ERR_COLOR, save=True)
       return
 
     color = LOG_TX_COLOR if direction == "TX" else LOG_RX_OK_COLOR
-    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3] if self._chk_timestamps.isChecked() else ""
-    ts_part = f"[{ts}] " if ts else ""
+    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    ts_part = f"[{ts}] " if self._chk_timestamps.isChecked() else ""
 
     # Optionally hide preamble bytes
     display_data = data
@@ -2105,8 +2106,8 @@ class HartMasterSim(QMainWindow):
     hex_str = " ".join(f"{b:02X}" for b in display_data)
     dir_arrow = "──▶" if direction == "TX" else "◀──"
 
-    header = f"{ts_part}{dir_arrow} {direction}  {label}  ({len(data)}B)"
-    self._append_log(header, color)
+    header = f"{dir_arrow} {direction}  {label}  ({len(data)}B)"
+    self._append_log(ts_part + header, color)
 
     if self._chk_annotate.isChecked():
       hex_aligned, ann_aligned = self._get_aligned_annotations(display_data, direction)
@@ -2115,7 +2116,9 @@ class HartMasterSim(QMainWindow):
     else:
       self._append_log(f"  {hex_str}", color)
 
-    self._session_log.append(f"{header}\n  {hex_str}")
+    # Saved log: always timestamped, at the end of the line (the report
+    # generator finds frames by lines starting with the arrow)
+    self._session_log.append(f"{header}  [{ts}]\n  {hex_str}")
 
 
   def _get_aligned_annotations(self, data: bytes, direction: str) -> tuple[str, str]:
@@ -2209,7 +2212,10 @@ class HartMasterSim(QMainWindow):
     self._append_log(f"  > {clean}", color)
     self._session_log.append(f"  > {clean}")
 
-  def _append_log(self, text: str, color: str = "#c8cdd3"):
+  def _append_log(self, text: str, color: str = "#c8cdd3", save: bool = False):
+    """One line in the Frame Log; save=True also puts it in the saved log."""
+    if save:
+      self._session_log.append(text)
     cursor = self._log.textCursor()
     cursor.movePosition(QTextCursor.End)
     fmt = cursor.charFormat()
@@ -2895,7 +2901,7 @@ class HartMasterSim(QMainWindow):
         if fields:
           summary_lines.append(("     Data: " + "; ".join(fields), LOG_DECODED_COLOR))
       for text, color in summary_lines:
-        self._append_log(text, color)
+        self._append_log(text, color, save=True)
 
   def _on_scenario_step_result(self, idx: int, ok: bool, reason: str):
     self._scenario_progress.setValue(idx + 1)

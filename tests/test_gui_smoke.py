@@ -427,3 +427,37 @@ def test_successful_cmd6_reply_updates_poll_address(app, window):
            _decoded=sim.decode_response(6, p["payload"]))
   window._on_response(p)
   assert window._spin_addr.value() == 5
+
+
+def test_saved_log_has_status_lines_of_manual_replies(app, window):
+  window._on_response(_cmd0_reply())
+  saved = "\n".join(window._session_log)
+  assert "  └─ CMD=0" in saved and "     Status: " in saved
+
+
+def test_saved_log_has_status_and_data_lines_of_scenario_steps(app, window):
+  name = next(n for n in SCENARIOS if n.startswith("10 - "))
+  _run_in_gui(app, window, name, FakeSlave())
+  saved = "\n".join(window._session_log)
+  assert "     Status: " in saved and "     Data: " in saved
+
+
+@pytest.mark.parametrize("timestamps", [False, True])
+def test_saved_frame_headers_are_timestamped_and_parseable(app, window, tmp_path, timestamps):
+  pytest.importorskip("docx")
+  sys.path.insert(0, os.path.join(os.path.dirname(HERE), "docs"))
+  import make_hart_test_report as report
+  window._chk_timestamps.setChecked(timestamps)
+  name = next(n for n in SCENARIOS if n.startswith("10 - "))
+  window._log_info("Connected to COM9")
+  window._run_all_title = "RUN SELECTED"
+  _run_in_gui(app, window, name, FakeSlave())
+  headers = [l for l in window._session_log if "──▶ TX" in l or "◀── RX" in l]
+  assert headers and all(l.startswith(("──▶ TX", "◀── RX")) for l in headers)
+  assert all(l.split("\n")[0].rstrip().endswith("]") for l in headers)   # [HH:MM:SS.mmm]
+  path = tmp_path / "log.txt"
+  path.write_text("\n".join(window._session_log), encoding="utf-8")
+  res = report.parse_log(str(path))
+  scns = res[0] if isinstance(res, tuple) else res
+  steps = scns[0]["steps"]
+  assert len(steps) == len(SCENARIOS[name]["steps"]) and all(st["tx"] for st in steps)
