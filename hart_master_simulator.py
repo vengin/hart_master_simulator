@@ -1272,8 +1272,14 @@ class HartMasterSim(QMainWindow):
   def __init__(self):
     super().__init__()
     self.setWindowTitle("HART Master Simulator  v1.1.11")
-    self.setMinimumSize(1400, 750)
-    self.resize(1482, 860)
+    # Fits a 1366x768 laptop; the left panel scrolls when the window is short
+    self.setMinimumSize(1000, 600)
+    width, height = 1482, 860
+    screen = QApplication.primaryScreen()
+    if screen is not None:
+      avail = screen.availableGeometry()
+      width, height = min(width, avail.width()), min(height, avail.height() - 40)
+    self.resize(max(width, 1000), max(height, 600))
 
     self._worker = HartWorker()
     self._worker.frame_logged.connect(self._on_frame_logged)
@@ -1343,7 +1349,15 @@ class HartMasterSim(QMainWindow):
     left_layout.addWidget(self._build_autopoll_panel())
     left_layout.addStretch()
 
-    splitter.addWidget(left)
+    # The command buttons are taller than a laptop screen: scroll vertically
+    left_scroll = QScrollArea()
+    left_scroll.setWidget(left)
+    left_scroll.setWidgetResizable(True)
+    left_scroll.setFrameShape(QFrame.NoFrame)
+    left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    left_scroll.setMinimumWidth(left.minimumWidth() + 12)
+    left_scroll.setMaximumWidth(left.maximumWidth() + 12)
+    splitter.addWidget(left_scroll)
 
     # Right panel: tabs
     right = QWidget()
@@ -1773,9 +1787,11 @@ class HartMasterSim(QMainWindow):
 
     self._timing_data = {}  # command number (int) → [latencies]
 
-    layout.addWidget(QLabel(
+    lbl_sto = QLabel(
       f"HART slave time-out (STO): the reply must start within {HART_STO_CHARS} character "
-      f"times = {HART_STO_MS:.0f} ms at 1200 baud 8O1; slower values are shown in orange."))
+      f"times = {HART_STO_MS:.0f} ms at 1200 baud 8O1; slower values are shown in orange.")
+    lbl_sto.setWordWrap(True)
+    layout.addWidget(lbl_sto)
 
     layout.addStretch()
     return w

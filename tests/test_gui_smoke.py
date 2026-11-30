@@ -544,3 +544,11 @@ def test_custom_frame_refuses_more_than_255_data_bytes(app, window):
   window._send_custom()
   assert window._worker._queue.empty()
   assert "255" in window._lbl_frame_preview.text()
+
+
+def test_window_fits_a_small_laptop_screen(app, window):
+  assert window.minimumWidth() <= 1024 and window.minimumHeight() <= 640
+  assert window.minimumSizeHint().height() <= 720       # left panel scrolls
+  timing, scenarios = window._tabs.widget(5), window._tabs.widget(1)
+  assert window._tabs.tabText(5).startswith("Timing")
+  assert timing.minimumSizeHint().width() <= scenarios.minimumSizeHint().width()
