@@ -1255,6 +1255,8 @@ class ScenarioTableWidget(QTableWidget):
 
 class HartMasterSim(QMainWindow):
   RUN_ALL_GAP_MS = 800    # pause between scenarios during Run All
+  # Frame Log lines kept on screen (oldest dropped by Qt); the saved log keeps all
+  MAX_LOG_BLOCKS = 20000
   # Remembers the ticked scenarios between sessions
   SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "hart_master_simulator_settings.json")
@@ -1286,8 +1288,6 @@ class HartMasterSim(QMainWindow):
     self._run_all_active = False
     self._run_all_results = []
     self._run_all_title = "RUN ALL"
-    self._log_lines = 0
-    self._max_log_lines = 2000
     self._session_log = []
 
     self._build_ui()
@@ -1633,6 +1633,7 @@ class HartMasterSim(QMainWindow):
 
     self._log = QTextEdit()
     self._log.setReadOnly(True)
+    self._log.document().setMaximumBlockCount(self.MAX_LOG_BLOCKS)
     # Force document-level layout font properties
     font = QFont("Consolas", 10)
     self._log.setFont(font)
@@ -1969,7 +1970,6 @@ class HartMasterSim(QMainWindow):
 
   def _clear_log(self):
     self._log.clear()
-    self._log_lines = 0
     self._session_log.clear()
 
   def _save_log(self):
@@ -2216,7 +2216,11 @@ class HartMasterSim(QMainWindow):
     """One line in the Frame Log; save=True also puts it in the saved log."""
     if save:
       self._session_log.append(text)
-    cursor = self._log.textCursor()
+    # Follow new lines only if the view is at the bottom: an operator who
+    # scrolled up to read is not pulled down by every new frame
+    sb = self._log.verticalScrollBar()
+    follow = sb.value() >= sb.maximum() - 2
+    cursor = QTextCursor(self._log.document())   # leaves the user's selection alone
     cursor.movePosition(QTextCursor.End)
     fmt = cursor.charFormat()
     fmt.setForeground(QColor(color))
@@ -2231,15 +2235,8 @@ class HartMasterSim(QMainWindow):
     cursor.setBlockFormat(bf)
     cursor.insertText(text)
     cursor.insertBlock(QTextBlockFormat(), fmt)
-    self._log.setTextCursor(cursor)
-    self._log.ensureCursorVisible()
-    self._log_lines += 1
-    if self._log_lines > self._max_log_lines:
-      # Trim top
-      cursor.movePosition(QTextCursor.Start)
-      cursor.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor, 50)
-      cursor.removeSelectedText()
-      self._log_lines -= 50
+    if follow:
+      sb.setValue(sb.maximum())
 
 
   def _populate_decode_table(self, parsed: dict):

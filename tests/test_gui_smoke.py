@@ -461,3 +461,25 @@ def test_saved_frame_headers_are_timestamped_and_parseable(app, window, tmp_path
   scns = res[0] if isinstance(res, tuple) else res
   steps = scns[0]["steps"]
   assert len(steps) == len(SCENARIOS[name]["steps"]) and all(st["tx"] for st in steps)
+
+
+def test_frame_log_is_bounded_by_qt_block_limit(app, window):
+  assert window._log.document().maximumBlockCount() >= 10000
+
+
+def test_frame_log_does_not_jump_to_bottom_while_scrolled_up(app, window):
+  window.show()
+  for i in range(300):
+    window._append_log(f"line {i}")
+  app.processEvents()
+  sb = window._log.verticalScrollBar()
+  assert sb.maximum() > 0
+  sb.setValue(0)                          # operator scrolled up to read
+  for i in range(20):
+    window._append_log(f"more {i}")
+  app.processEvents()
+  assert sb.value() == 0
+  sb.setValue(sb.maximum())               # back at the bottom: follow new lines
+  window._append_log("tail")
+  app.processEvents()
+  assert sb.value() == sb.maximum()
