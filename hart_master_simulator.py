@@ -1768,17 +1768,21 @@ class HartMasterSim(QMainWindow):
   # -- Slots --------------------------------------------------------------
 
   def _refresh_ports(self):
+    """Port list (timer, every 3 s): rebuilt only when it changed, and not
+    while the operator has the drop-down open."""
+    ports = [p.device for p in serial.tools.list_ports.comports()] or ["(no ports)"]
+    shown = [self._cb_port.itemText(i) for i in range(self._cb_port.count())]
+    if ports == shown or self._cb_port.view().isVisible():
+      return
     current = self._cb_port.currentText()
-    ports = [p.device for p in serial.tools.list_ports.comports()]
+    self._cb_port.blockSignals(True)
     self._cb_port.clear()
-    if ports:
-      self._cb_port.addItems(ports)
-      if current in ports:
-        self._cb_port.setCurrentText(current)
-      elif "COM3" in ports:
-        self._cb_port.setCurrentText("COM3")
-    else:
-      self._cb_port.addItem("(no ports)")
+    self._cb_port.addItems(ports)
+    if current in ports:
+      self._cb_port.setCurrentText(current)
+    elif "COM3" in ports:
+      self._cb_port.setCurrentText("COM3")
+    self._cb_port.blockSignals(False)
 
   def _update_addr_mode(self, idx):
     long_mode = idx == 1

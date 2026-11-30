@@ -483,3 +483,29 @@ def test_frame_log_does_not_jump_to_bottom_while_scrolled_up(app, window):
   window._append_log("tail")
   app.processEvents()
   assert sb.value() == sb.maximum()
+
+
+def _fake_ports(monkeypatch, names):
+  from types import SimpleNamespace
+  monkeypatch.setattr(sim.serial.tools.list_ports, "comports",
+                      lambda: [SimpleNamespace(device=n) for n in names])
+
+
+def test_port_list_not_rebuilt_when_unchanged(app, window, monkeypatch):
+  _fake_ports(monkeypatch, ["COM3", "COM7"])
+  window._refresh_ports()
+  window._cb_port.setCurrentText("COM7")
+  changes = []
+  window._cb_port.currentIndexChanged.connect(changes.append)
+  window._refresh_ports()
+  assert changes == [] and window._cb_port.currentText() == "COM7"
+
+
+def test_port_list_not_rebuilt_while_dropdown_is_open(app, window, monkeypatch):
+  _fake_ports(monkeypatch, ["COM3"])
+  window._refresh_ports()
+  view = window._cb_port.view()
+  monkeypatch.setattr(view, "isVisible", lambda: True)
+  _fake_ports(monkeypatch, ["COM3", "COM9"])
+  window._refresh_ports()
+  assert window._cb_port.count() == 1
