@@ -325,3 +325,31 @@ def test_master_type_labels_describe_address_bit(app, window):
   assert texts[0].startswith("Primary") and texts[1].startswith("Secondary")
   assert all("bit 7" in t and "0x0" not in t for t in texts)
   assert "delimiter 0x01" not in window._cb_master.toolTip()
+
+
+def _manual_exchange(window):
+  """Process the queued manual request in this thread; returns [(dir, frame)]."""
+  frames = []
+  window._worker.frame_logged.connect(lambda d, lbl, data, lat: frames.append((d, data)))
+  window._worker._process(window._worker._queue.get_nowait())
+  return frames
+
+
+def test_bad_checksum_frame_follows_settings_and_reads_reply(app, window):
+  window._worker.stop()                       # requests are processed by the test
+  slave = FakeSlave()
+  slave.is_open = True
+  window._worker._port = slave
+  window._connected = True
+  window._cb_addr_mode.setCurrentIndex(1)     # long frame
+  window._le_unique_id.setText(UNIQUE_ADDR.hex(" "))
+  window._cb_master.setCurrentIndex(1)        # secondary
+  window._spin_custom_cmd.setValue(13)
+  window._le_custom_data.setText("01 02")
+  window._send_bad_checksum()
+  frames = _manual_exchange(window)
+  assert [d for d, _ in frames] == ["TX", "RX"]
+  tx = frames[0][1].lstrip(b"\xff")
+  assert tx[0] == 0x82 and tx[1] == UNIQUE_ADDR[0]          # long, secondary (bit 7 = 0)
+  assert tx[6:10] == bytes([13, 2, 1, 2])                   # cmd, byte count, data
+  assert tx[-1] != sim.calc_checksum(tx[:-1])

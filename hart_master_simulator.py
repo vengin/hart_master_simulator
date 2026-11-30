@@ -665,8 +665,9 @@ class HartWorker(QThread):
     self._cancel.clear()
 
   def queue_command(self, address, command, data=b"",
-                    use_long=False, unique_id=None, label=""):
-    self._queue.put((address, command, data, use_long, unique_id, label))
+                    use_long=False, unique_id=None, label="", corrupt_cs=False):
+    """corrupt_cs: send the frame with an inverted checksum (error injection)."""
+    self._queue.put((address, command, data, use_long, unique_id, label, corrupt_cs))
 
   def has_queued(self, label_prefix: str) -> bool:
     """True if a not-yet-sent command whose label starts with label_prefix
@@ -697,7 +698,8 @@ class HartWorker(QThread):
   def _process(self, item):
     """Send one queued request and report the answer (worker thread).
     Never raises: an exception escaping QThread.run() aborts the process."""
-    address, command, data, use_long, unique_id, label = item
+    address, command, data, use_long, unique_id, label, *rest = item
+    corrupt_cs = bool(rest and rest[0])
     try:
       port = self._port
       if not port or not port.is_open:
@@ -710,6 +712,8 @@ class HartWorker(QThread):
       else:
         frame = build_short_frame(address, command, data,
                                   self._preambles, self._master_type)
+      if corrupt_cs:
+        frame = frame[:-1] + bytes([frame[-1] ^ 0xFF])
 
       self.frame_logged.emit("TX", label, frame, 0.0)
       with self.io_lock:
@@ -1776,14 +1780,16 @@ class HartMasterSim(QMainWindow):
       return False
     return True
 
-  def _send_command(self, cmd: int, data: bytes = b"", label: str = ""):
+  def _send_command(self, cmd: int, data: bytes = b"", label: str = "",
+                    corrupt_cs: bool = False):
     if not self._can_send():
       return
     use_long = self._cb_addr_mode.currentIndex() == 1
     unique_id = self._get_unique_id() if use_long else None
     self._worker.queue_command(
       self._spin_addr.value(), cmd, data,
-      use_long=use_long, unique_id=unique_id, label=label or f"CMD {cmd}"
+      use_long=use_long, unique_id=unique_id, label=label or f"CMD {cmd}",
+      corrupt_cs=corrupt_cs,
     )
 
   def _get_unique_id(self) -> bytes | None:
@@ -1798,28 +1804,30 @@ class HartMasterSim(QMainWindow):
     except Exception:
       return self._unique_id
 
-  def _send_custom(self):
-    cmd = self._spin_custom_cmd.value()
+  def _custom_data(self) -> bytes | None:
+    """Custom Frame data bytes, or None (logged) if the hex text is invalid."""
     data_text = self._le_custom_data.text().strip()
     try:
-      data = bytes.fromhex(data_text.replace(" ", "")) if data_text else b""
+      return bytes.fromhex(data_text.replace(" ", "")) if data_text else b""
     except ValueError:
       self._log_info("Invalid hex data - check your input")
-      return
-    self._send_command(cmd, data, f"CUSTOM CMD {cmd}")
+      return None
+
+  def _send_custom(self):
+    cmd = self._spin_custom_cmd.value()
+    data = self._custom_data()
+    if data is not None:
+      self._send_command(cmd, data, f"CUSTOM CMD {cmd}")
 
   def _send_bad_checksum(self):
-    if not self._can_send():
-      return
+    """The Custom Frame with an inverted checksum, sent like any manual command
+    (address mode, master type, preambles); the slave's answer is logged."""
     cmd = self._spin_custom_cmd.value()
-    addr = self._spin_addr.value()
-    frame = build_short_frame(addr, cmd, b"", self._spin_preambles.value())
-    # Corrupt the last byte (checksum)
-    frame = frame[:-1] + bytes([(frame[-1] ^ 0xFF)])
+    data = self._custom_data()
+    if data is None or not self._can_send():
+      return
     self._log_info("Injecting BAD CHECKSUM frame - testing slave error response")
-    self._worker._port.write(frame)
-    self._worker._port.flush()
-    self._log_frame("TX", "BAD CHECKSUM TEST", frame, 0)
+    self._send_command(cmd, data, f"BAD CHECKSUM CMD {cmd}", corrupt_cs=True)
 
   def _update_frame_preview(self):
     cmd = self._spin_custom_cmd.value()
