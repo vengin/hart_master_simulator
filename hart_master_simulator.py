@@ -22,7 +22,8 @@ from PyQt5.QtGui import (QFont, QColor, QPalette, QTextCursor, QFontDatabase,
 
 from scenarios import SCENARIOS
 from hart_codec import encode_packed_ascii, decode_packed_ascii
-from hart_cp import CP_COMMANDS, CP_DECODERS, encode_cp_request
+from hart_cp import (CP_COMMANDS, CP_DECODERS, TRANSFER_FUNCTIONS, encode_cp_request,
+                     fmt_float)
 
 # --- HART PROTOCOL CONSTANTS ------------------------------------------------
 
@@ -526,6 +527,31 @@ def decode_cmd14(payload: bytes) -> dict:
   }
 
 
+# Common Table 6 (Alarm Selection Codes) and Common Table 7 (Write Protect Codes)
+ALARM_SELECTION = {0: "High", 1: "Low", 239: "Hold Last Output Value", 250: "Not Used",
+                   251: "None", 252: "Unknown", 253: "Special"}
+WRITE_PROTECT = {0: "No", 1: "Yes", 250: "Not Used", 251: "None", 252: "Unknown",
+                 253: "Special"}
+
+
+def decode_cmd15(payload: bytes) -> dict:
+  """C15 Read Device Information (18 data bytes)."""
+  if len(payload) < 18:
+    return {"error": f"Too short: {len(payload)} bytes (need 18)"}
+  alarm, tf, units, wp = payload[0], payload[1], payload[2], payload[15]
+  return {
+    "PV alarm selection": f"{alarm} ({ALARM_SELECTION.get(alarm, 'unknown')})",
+    "PV transfer function": f"{tf} ({TRANSFER_FUNCTIONS.get(tf, 'unknown')})",
+    "PV range units": f"{units} ({UNIT_CODES.get(units, 'unknown')})",
+    "PV upper range value": fmt_float(payload[3:7]),
+    "PV lower range value": fmt_float(payload[7:11]),
+    "PV damping": fmt_float(payload[11:15]) + " s",
+    "Write protect": f"{wp} ({WRITE_PROTECT.get(wp, 'unknown')})",
+    "Reserved (250)": str(payload[16]),
+    "PV analog channel flags": f"0x{payload[17]:02X}",
+  }
+
+
 def decode_cmd16(payload: bytes) -> dict:
   if len(payload) < 3:
     return {"error": f"Too short: {len(payload)} bytes (need 3)"}
@@ -593,6 +619,7 @@ def decode_response(cmd: int, payload: bytes) -> dict | None:
     12: decode_cmd12,
     13: decode_cmd13,
     14: decode_cmd14,
+    15: decode_cmd15,
     16: decode_cmd16,
     17: decode_cmd12,   # response echoes the message
     18: decode_cmd13,   # response echoes tag/descriptor/date
@@ -1437,7 +1464,9 @@ class HartMasterSim(QMainWindow):
     for cmd_num, label in commands:
       btn = QPushButton(label)
       btn.setFixedHeight(22)
-      if cmd_num == 11:
+      if cmd_num == 6:
+        btn.clicked.connect(self._send_cmd6_prompt)
+      elif cmd_num == 11:
         btn.clicked.connect(self._send_cmd11_prompt)
       elif cmd_num == 54:
         btn.clicked.connect(self._send_cmd54_prompt)
@@ -1446,6 +1475,24 @@ class HartMasterSim(QMainWindow):
       layout.addWidget(btn)
 
     return grp
+
+  def _send_cmd6_prompt(self):
+    """Command 6 - Write Polling Address: new address (0-63) + Loop Current Mode.
+    (Without data bytes the device can only answer RC 5.)"""
+    from PyQt5.QtWidgets import QInputDialog
+    addr, ok = QInputDialog.getInt(self, "Command 6 - Write Polling Address",
+                                   "New polling address (0-63):", self._spin_addr.value(),
+                                   0, 63, 1)
+    if not ok:
+      return
+    modes = ["1 - Enabled (analog loop current signalling)",
+             "0 - Disabled (loop current fixed, multi-drop)"]
+    mode, ok = QInputDialog.getItem(self, "Command 6 - Loop Current Mode",
+                                    "Loop current mode:", modes, 0, False)
+    if not ok:
+      return
+    self._send_command(6, bytes([addr, int(mode.split(" ", 1)[0])]),
+                       "Cmd6 - Write Polling Address")
 
   def _send_cmd11_prompt(self):
     """Command 11 - Read Unique Identifier by Tag (HART 7).
@@ -1969,6 +2016,13 @@ class HartMasterSim(QMainWindow):
         self._le_unique_id.setText(uid_str)
         self._lbl_unique_learned.setText(f"✓ Learned: {uid_str}")
         self._lbl_unique_learned.setStyleSheet("color: #4caf50;")
+
+    # Cmd6 accepted: follow the device to its new polling address
+    if (cmd == 6 and frame_ok and parsed["st1"] == 0 and parsed.get("payload")
+        and (parsed["payload"][0] & ADDR_MASK) != self._spin_addr.value()):
+      new_addr = parsed["payload"][0] & ADDR_MASK
+      self._spin_addr.setValue(new_addr)
+      self._log_info(f"Poll addr set to {new_addr} (Cmd6 accepted by the device)")
 
     # Append parsed info to log
     cs_status = "✓ Checksum OK" if parsed.get("cs_ok") else "✗ Checksum FAIL"

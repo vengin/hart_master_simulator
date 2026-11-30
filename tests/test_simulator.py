@@ -552,3 +552,13 @@ def test_worker_refuses_long_frame_without_unique_id():
   worker.error_occurred.connect(errors.append)
   worker._process((0, 0, b"", True, None, "Cmd0"))
   assert slave.log == [] and errors
+
+
+def test_decode_cmd15_device_information():
+  raw = FakeSlave()._handle(sim.build_short_frame(0, 15))
+  d = sim.decode_response(15, sim.parse_response(raw)["payload"])
+  assert "error" not in d
+  assert {"PV alarm selection", "PV transfer function", "PV range units",
+          "PV upper range value", "PV lower range value", "PV damping",
+          "Write protect", "PV analog channel flags"} <= set(d)
+  assert d["PV transfer function"].startswith("0 (Linear)")

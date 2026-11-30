@@ -401,3 +401,28 @@ def test_invalid_unique_id_text_is_refused(app, window):
   window._le_unique_id.setText("12 34")
   window._send_command(1, b"", "Cmd1")
   assert window._worker._queue.empty()
+
+
+def test_cmd6_button_asks_for_address_and_loop_mode(app, window, monkeypatch):
+  from PyQt5.QtWidgets import QInputDialog, QPushButton
+  monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (5, True)))
+  monkeypatch.setattr(QInputDialog, "getItem", staticmethod(lambda *a, **k: (a[3][0], True)))
+  window._worker.stop()
+  slave = FakeSlave()
+  slave.is_open = True
+  window._worker._port = slave
+  window._connected = True
+  btn = next(b for b in window._grp_commands.findChildren(QPushButton)
+             if b.text().startswith("Cmd6 "))
+  btn.click()
+  item = window._worker._queue.get_nowait()
+  assert (item[1], item[2]) == (6, bytes([5, 1]))
+
+
+def test_successful_cmd6_reply_updates_poll_address(app, window):
+  raw = FakeSlave()._handle(sim.build_short_frame(0, 6, bytes([5, 1])))
+  p = sim.parse_response(raw)
+  p.update(_command=6, _label="Cmd6", _latency_ms=10.0,
+           _decoded=sim.decode_response(6, p["payload"]))
+  window._on_response(p)
+  assert window._spin_addr.value() == 5
