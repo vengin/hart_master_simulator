@@ -353,3 +353,51 @@ def test_bad_checksum_frame_follows_settings_and_reads_reply(app, window):
   assert tx[0] == 0x82 and tx[1] == UNIQUE_ADDR[0]          # long, secondary (bit 7 = 0)
   assert tx[6:10] == bytes([13, 2, 1, 2])                   # cmd, byte count, data
   assert tx[-1] != sim.calc_checksum(tx[:-1])
+
+
+def _cmd0_reply(corrupt=False):
+  raw = FakeSlave()._handle(sim.build_short_frame(0, 0))
+  if corrupt:
+    raw = raw[:-1] + bytes([raw[-1] ^ 0xFF])
+  p = sim.parse_response(raw)
+  p.update(_command=0, _label="Cmd0", _latency_ms=10.0,
+           _decoded=sim.decode_response(0, p["payload"]))
+  return p
+
+
+def test_cmd0_reply_with_bad_checksum_does_not_set_unique_id(app, window):
+  window._on_response(_cmd0_reply(corrupt=True))
+  assert window._unique_id is None and window._le_unique_id.text() == ""
+  window._on_response(_cmd0_reply())
+  assert window._unique_id == UNIQUE_ADDR
+
+
+def test_reply_for_other_command_is_flagged(app, window):
+  p = _cmd0_reply()
+  p["_command"] = 1
+  window._on_response(p)
+  assert "request was Cmd1" in window._log.toPlainText()
+
+
+def _stopped_worker_window(window):
+  window._worker.stop()
+  slave = FakeSlave()
+  slave.is_open = True
+  window._worker._port = slave
+  window._connected = True
+  window._cb_addr_mode.setCurrentIndex(1)
+
+
+def test_long_mode_without_unique_id_is_refused(app, window):
+  _stopped_worker_window(window)
+  window._send_command(1, b"", "Cmd1")
+  assert window._worker._queue.empty()
+  assert "unique ID" in window._log.toPlainText()
+
+
+def test_invalid_unique_id_text_is_refused(app, window):
+  _stopped_worker_window(window)
+  window._unique_id = UNIQUE_ADDR
+  window._le_unique_id.setText("12 34")
+  window._send_command(1, b"", "Cmd1")
+  assert window._worker._queue.empty()

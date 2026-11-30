@@ -706,7 +706,10 @@ class HartWorker(QThread):
         self.error_occurred.emit("Port not open")
         return
 
-      if use_long and unique_id:
+      if use_long:
+        if not unique_id:
+          self.error_occurred.emit(f"{label}: long frame needs a unique ID (send Cmd0 first)")
+          return
         frame = build_long_frame(unique_id, command, data,
                                  self._preambles, self._master_type)
       else:
@@ -726,9 +729,12 @@ class HartWorker(QThread):
         parsed["_command"] = command
         parsed["_label"] = label
         parsed["_latency_ms"] = latency_ms
-        decoded = decode_response(command, parsed.get("payload", b""))
-        if decoded:
-          parsed["_decoded"] = decoded
+        if parsed.get("ok"):
+          # Decode what the slave answered (a late or foreign reply may be for
+          # another command than the request)
+          decoded = decode_response(parsed["cmd"], parsed.get("payload", b""))
+          if decoded:
+            parsed["_decoded"] = decoded
       self.response_ready.emit(parsed or {"error": "No response", "_label": label})
 
     except Exception as e:
@@ -1786,6 +1792,10 @@ class HartMasterSim(QMainWindow):
       return
     use_long = self._cb_addr_mode.currentIndex() == 1
     unique_id = self._get_unique_id() if use_long else None
+    if use_long and unique_id is None:
+      self._log_info("Long address mode: no valid unique ID (5 hex bytes) - send Cmd0 in "
+                     "short mode to learn it, or enter it", color=LOG_RX_ERR_COLOR)
+      return
     self._worker.queue_command(
       self._spin_addr.value(), cmd, data,
       use_long=use_long, unique_id=unique_id, label=label or f"CMD {cmd}",
@@ -1793,16 +1803,19 @@ class HartMasterSim(QMainWindow):
     )
 
   def _get_unique_id(self) -> bytes | None:
+    """Long address: the Unique ID field if filled in, else the learned one.
+    None if there is none or the field is not 5 hex bytes (no silent fallback
+    to the learned address: that could be another device)."""
     text = self._le_unique_id.text().strip()
     if not text:
       return self._unique_id
     try:
       parts = [int(x, 16) for x in text.split()]
-      if len(parts) != 5:
-        raise ValueError("Need 5 bytes")
-      return bytes(parts)
-    except Exception:
-      return self._unique_id
+    except ValueError:
+      return None
+    if len(parts) != 5 or not all(0 <= p <= 0xFF for p in parts):
+      return None
+    return bytes(parts)
 
   def _custom_data(self) -> bytes | None:
     """Custom Frame data bytes, or None (logged) if the hex text is invalid."""
@@ -1934,8 +1947,10 @@ class HartMasterSim(QMainWindow):
     self._timing_data[key].append(latency)
     self._refresh_timing_table()
 
-    # Learn unique ID from Cmd0
+    # Learn unique ID from a valid Cmd0 reply only
     decoded = parsed.get("_decoded")
+    frame_ok = (parsed.get("cs_ok") and parsed.get("is_ack") and parsed.get("complete")
+                and not parsed.get("comm_error"))
     if cmd == 0 and decoded:
       if "error" in decoded:
         self._log_info(
@@ -1944,6 +1959,9 @@ class HartMasterSim(QMainWindow):
         )
         self._lbl_unique_learned.setText("✗ Decode failed")
         self._lbl_unique_learned.setStyleSheet("color: #f87171;")
+      elif not frame_ok:
+        self._log_info("⚠  Cmd0 reply not used for the unique ID (checksum / frame error)",
+                       color=LOG_RX_ERR_COLOR)
       elif "_unique_id" in decoded:
         uid = decoded["_unique_id"]
         self._unique_id = uid
@@ -1967,6 +1985,9 @@ class HartMasterSim(QMainWindow):
     ]
     if parsed["dev_flags"]:
       lines.append((f"     Device: {', '.join(parsed['dev_flags'])}", LOG_INFO_COLOR))
+    req = parsed.get("_command")
+    if req is not None and req != cmd:
+      lines.append((f"     ⚠ Reply is for Cmd{cmd}, request was Cmd{req}", LOG_RX_ERR_COLOR))
 
     for text, color in lines:
       self._append_log(text, color)

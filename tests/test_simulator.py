@@ -501,3 +501,54 @@ def test_operator_cancel_at_power_cycle_still_restores_polling_address():
   steps, ran = _run_with_abort("19", slave, cancel_manual=True)
   assert slave.ram["poll"] == 0                                  # not stranded at 5
   assert ran[-1] == steps[-1]["label"]
+
+
+# ---------------------------------------------------------------------------
+# Manual (worker) replies
+# ---------------------------------------------------------------------------
+
+class CannedPort:
+  """Answers every request with the same bytes."""
+  is_open = True
+
+  def __init__(self, reply):
+    self.reply, self.rx = reply, b""
+
+  @property
+  def in_waiting(self):
+    return len(self.rx)
+
+  def read(self, n):
+    d, self.rx = self.rx[:n], self.rx[n:]
+    return d
+
+  def reset_input_buffer(self):
+    self.rx = b""
+
+  def flush(self):
+    pass
+
+  def write(self, frame):
+    self.rx += self.reply
+    return len(frame)
+
+
+def test_worker_decodes_by_reply_command():
+  cmd1_reply = FakeSlave()._handle(sim.build_short_frame(0, 1))
+  worker = sim.HartWorker()
+  worker._port, worker._timeout = CannedPort(cmd1_reply), 0.01
+  got = []
+  worker.response_ready.connect(got.append)
+  worker._process((0, 0, b"", False, None, "Cmd0"))      # request Cmd0, reply Cmd1
+  assert got[0]["cmd"] == 1 and "PV unit code" in got[0]["_decoded"]
+
+
+def test_worker_refuses_long_frame_without_unique_id():
+  slave = FakeSlave()
+  slave.is_open = True
+  worker = sim.HartWorker()
+  worker._port, worker._timeout = slave, 0.01
+  errors = []
+  worker.error_occurred.connect(errors.append)
+  worker._process((0, 0, b"", True, None, "Cmd0"))
+  assert slave.log == [] and errors
