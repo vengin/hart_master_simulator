@@ -837,6 +837,8 @@ class AutoPollWorker(QThread):
 # --- STYLE ------------------------------------------------------------------
 # Next to this script, so the app also starts from another working directory
 STYLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style.qss")
+# Save Log opens here (next to the script, not the folder the app was started from)
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
 def load_stylesheet() -> str:
@@ -2026,6 +2028,11 @@ class HartMasterSim(QMainWindow):
 
   def _save_log(self):
     default_name = f"hart_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+    try:
+      os.makedirs(LOG_DIR, exist_ok=True)
+      default_name = os.path.join(LOG_DIR, default_name)
+    except OSError:
+      pass                                     # read-only install: current folder
     filename, _ = QFileDialog.getSaveFileName(self, "Save Session Log", default_name, "Text Files (*.txt);;All Files (*)")
     if not filename:
       return

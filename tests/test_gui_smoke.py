@@ -622,3 +622,17 @@ def test_report_ignores_manual_frames_outside_scenarios(app, window, tmp_path):
   steps = scns[0]["steps"]
   assert len(steps) == len(SCENARIOS[name]["steps"])
   assert all(st["tx"] not in (manual, manual.lstrip(b"\xff")) for st in steps)
+
+
+def test_save_log_dialog_opens_in_logs_folder(app, window, tmp_path, monkeypatch):
+  logs = tmp_path / "logs"                      # does not exist yet
+  monkeypatch.setattr(sim, "LOG_DIR", str(logs))
+  seen = {}
+  def fake_dialog(parent, caption, path, filters):
+    seen["path"] = path
+    return "", ""                                # operator cancels
+  monkeypatch.setattr(sim.QFileDialog, "getSaveFileName", fake_dialog)
+  window._save_log()
+  assert os.path.dirname(seen["path"]) == str(logs)
+  assert os.path.basename(seen["path"]).startswith("hart_log_")
+  assert logs.is_dir()
