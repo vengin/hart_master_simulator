@@ -571,3 +571,29 @@ def test_finished_scenario_keeps_its_step_results_when_shown_again(app, window, 
   assert all(window._scenario_table.item(i, 2).text().startswith("✓") for i in range(n))
   assert all(window._scenario_table.item(i, 3).text().endswith("ms") for i in range(n))
   assert window._lbl_scenario_summary.text().startswith("Done: %d/%d OK" % (n, n))
+
+
+def _too_short(window, app):
+  """Shown window, then made too short for the left panel."""
+  window.show()
+  app.processEvents()
+  window.resize(1200, 600)
+  app.processEvents()
+  bar = window._left_scroll.verticalScrollBar()
+  assert bar.maximum() > 0                      # precondition: panel scrolls
+  return bar
+
+
+def test_window_grows_to_show_whole_left_panel(window, app):
+  bar = _too_short(window, app)
+  window._fit_left_panel(avail_height=5000)
+  app.processEvents()
+  assert bar.maximum() == 0
+
+
+def test_left_panel_fit_stops_at_screen_height(window, app):
+  bar = _too_short(window, app)
+  window._fit_left_panel(avail_height=650)
+  app.processEvents()
+  assert window.frameGeometry().height() <= 650
+  assert bar.maximum() > 0                      # still scrolls on a small screen

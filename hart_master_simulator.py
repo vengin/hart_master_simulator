@@ -1278,6 +1278,7 @@ class HartMasterSim(QMainWindow):
       avail = screen.availableGeometry()
       width, height = min(width, avail.width()), min(height, avail.height() - 40)
     self.resize(max(width, 1000), max(height, 600))
+    self._left_fitted = False      # first show grows the window to the left panel
 
     self._worker = HartWorker()
     self._worker.frame_logged.connect(self._on_frame_logged)
@@ -1349,7 +1350,7 @@ class HartMasterSim(QMainWindow):
     left_layout.addStretch()
 
     # The command buttons are taller than a laptop screen: scroll vertically
-    left_scroll = QScrollArea()
+    left_scroll = self._left_scroll = QScrollArea()
     left_scroll.setWidget(left)
     left_scroll.setWidgetResizable(True)
     left_scroll.setFrameShape(QFrame.NoFrame)
@@ -3043,6 +3044,37 @@ class HartMasterSim(QMainWindow):
         "  after the first response to each master\n"
         "• HART revision mismatch (slave HART5 vs master expects HART7)\n"
       )
+
+  def showEvent(self, event):
+    super().showEvent(event)
+    if not self._left_fitted:
+      self._left_fitted = True
+      QTimer.singleShot(0, self._fit_left_panel)   # after the first layout pass
+
+  def _fit_left_panel(self, avail_height: int = None, passes: int = 3):
+    """Grow the window so the left panel shows everything without scrolling,
+    as far as the screen height allows (the panel scrolls on smaller screens).
+    Checks again after each resize: the first layout pass can still be a pixel off."""
+    overflow = self._left_scroll.verticalScrollBar().maximum()
+    if overflow <= 0:
+      return
+    avail, max_h = None, avail_height
+    if max_h is None:
+      handle = self.windowHandle()
+      screen = handle.screen() if handle is not None else QApplication.primaryScreen()
+      if screen is None:
+        return
+      avail = screen.availableGeometry()
+      max_h = avail.height()
+    title_bar = self.frameGeometry().height() - self.height()
+    new_h = min(self.height() + overflow, max_h - title_bar)
+    if new_h <= self.height():
+      return
+    self.resize(self.width(), new_h)
+    if avail is not None and self.frameGeometry().bottom() > avail.bottom():
+      self.move(self.x(), max(avail.top(), avail.bottom() + 1 - self.frameGeometry().height()))
+    if passes > 1:
+      QTimer.singleShot(0, lambda: self._fit_left_panel(avail_height, passes - 1))
 
   def closeEvent(self, event):
     self._stop_autopoll()
