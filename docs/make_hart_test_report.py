@@ -410,8 +410,10 @@ def parse_log(path):
       cur = {"no": int(m.group(1)), "seq": int(m.group(2)), "title": m.group(4).strip(),
              "steps": [], "line": i + 1, "done": ""}
       scns.append(cur)
+      step = None
     elif (m := re.match(r"  > ═══ SCENARIO (\d+) DONE: (.*) ═══", ln)):
       cur["done"] = m.group(2)
+      step = None          # frames after this are manual commands, not steps
     elif (m := re.match(r"  >   \[(\d+)\] (.*)", ln)):
       step = {"n": int(m.group(1)), "label": m.group(2).strip(), "tx": None, "rx": None,
               "result": "", "info": "", "line": i + 1, "scn": cur["no"],
@@ -422,9 +424,9 @@ def parse_log(path):
       while j < len(lines) and HEX_LINE.match(lines[j]):
         hexs.append(lines[j].strip())
         j += 1
-      b = bytes.fromhex(" ".join(hexs))
-      step["tx" if ln.startswith("──▶") else "rx"] = b
-      step["tx_line" if ln.startswith("──▶") else "rx_line"] = i + 2
+      if step is not None:     # manual frames outside a scenario step are not reported
+        step["tx" if ln.startswith("──▶") else "rx"] = bytes.fromhex(" ".join(hexs))
+        step["tx_line" if ln.startswith("──▶") else "rx_line"] = i + 2
       i = j - 1
     elif (m := re.match(r"  >      Result: (.*)", ln)):
       res = m.group(1)

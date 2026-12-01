@@ -602,3 +602,23 @@ def test_left_panel_fit_stops_at_screen_height(window, app):
   app.processEvents()
   assert window.frameGeometry().height() <= 650
   assert bar.maximum() > 0                      # still scrolls on a small screen
+
+
+def test_report_ignores_manual_frames_outside_scenarios(app, window, tmp_path):
+  pytest.importorskip("docx")
+  sys.path.insert(0, os.path.join(os.path.dirname(HERE), "docs"))
+  import make_hart_test_report as report
+  manual = sim.build_short_frame(0, 123, b"", 5)      # a command no scenario 10 step sends
+  window._log_info("Connected to COM9")
+  window._log_frame("TX", "Cmd123 - manual, before the run", manual, 0)
+  name = next(n for n in SCENARIOS if n.startswith("10 - "))
+  window._run_all_title = "RUN SELECTED"
+  _run_in_gui(app, window, name, FakeSlave())
+  window._log_frame("TX", "Cmd123 - manual, after the run", manual, 0)
+  path = tmp_path / "log.txt"
+  path.write_text("\n".join(window._session_log), encoding="utf-8")
+  res = report.parse_log(str(path))
+  scns = res[0] if isinstance(res, tuple) else res
+  steps = scns[0]["steps"]
+  assert len(steps) == len(SCENARIOS[name]["steps"])
+  assert all(st["tx"] not in (manual, manual.lstrip(b"\xff")) for st in steps)
