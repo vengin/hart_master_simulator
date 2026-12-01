@@ -2165,9 +2165,8 @@ class HartMasterSim(QMainWindow):
     else:
       self._append_log(f"  {hex_str}", color)
 
-    # Saved log: always timestamped, at the end of the line (the report
-    # generator finds frames by lines starting with the arrow)
-    self._session_log.append(f"{header}  [{ts}]\n  {hex_str}")
+    # Saved log: header as on screen (timestamp only with Timestamps ticked), plain hex
+    self._session_log.append(f"{ts_part}{header}\n  {hex_str}")
 
 
   def _get_aligned_annotations(self, data: bytes, direction: str) -> tuple[str, str]:

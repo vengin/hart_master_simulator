@@ -2,6 +2,7 @@
 scenarios on its QThread runner against FakeSlave, and the result table must
 show the runner's verdict for every step."""
 import os
+import re
 import sys
 import time
 
@@ -443,7 +444,8 @@ def test_saved_log_has_status_and_data_lines_of_scenario_steps(app, window):
 
 
 @pytest.mark.parametrize("timestamps", [False, True])
-def test_saved_frame_headers_are_timestamped_and_parseable(app, window, tmp_path, timestamps):
+def test_saved_frame_headers_follow_timestamps_checkbox_and_parse(app, window, tmp_path,
+                                                                 timestamps):
   pytest.importorskip("docx")
   sys.path.insert(0, os.path.join(os.path.dirname(HERE), "docs"))
   import make_hart_test_report as report
@@ -452,9 +454,12 @@ def test_saved_frame_headers_are_timestamped_and_parseable(app, window, tmp_path
   window._log_info("Connected to COM9")
   window._run_all_title = "RUN SELECTED"
   _run_in_gui(app, window, name, FakeSlave())
-  headers = [l for l in window._session_log if "──▶ TX" in l or "◀── RX" in l]
-  assert headers and all(l.startswith(("──▶ TX", "◀── RX")) for l in headers)
-  assert all(l.split("\n")[0].rstrip().endswith("]") for l in headers)   # [HH:MM:SS.mmm]
+  headers = [l.split("\n")[0] for l in window._session_log if "──▶ TX" in l or "◀── RX" in l]
+  assert headers
+  # Same as on screen: "[HH:MM:SS.mmm] ──▶ TX ..." only with Timestamps ticked
+  stamped = re.compile(r"^\[\d\d:\d\d:\d\d\.\d{3}\] (──▶ TX|◀── RX)")
+  plain = re.compile(r"^(──▶ TX|◀── RX)[^\[\]]*$")
+  assert all((stamped if timestamps else plain).match(l) for l in headers), headers[:2]
   path = tmp_path / "log.txt"
   path.write_text("\n".join(window._session_log), encoding="utf-8")
   res = report.parse_log(str(path))

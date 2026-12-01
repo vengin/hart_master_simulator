@@ -396,9 +396,11 @@ def frame_rows(raw, is_req):
 
 # --------------------------------------------------------------- log parsing
 HEX_LINE = re.compile(r"^  ([0-9A-F]{2})( [0-9A-F]{2})*\s*$")
+# Frame headers start with "[HH:MM:SS.mmm] " when Timestamps was ticked
+TIMESTAMP = re.compile(r"^\[\d\d:\d\d:\d\d\.\d{3}\] (?=──▶ TX|◀── RX)")
 
 def parse_log(path):
-  lines = open(path, encoding="utf-8").read().splitlines()
+  lines = [TIMESTAMP.sub("", ln) for ln in open(path, encoding="utf-8").read().splitlines()]
   scns, cur, step, meta = [], None, None, {"skipped": "", "port": ""}
   i = 0
   while i < len(lines):
