@@ -322,10 +322,11 @@ def test_scenario_steps_use_gui_timeout(app, window):
   assert window._scenario_runner._timeout == 1.5
 
 
-def test_master_type_labels_describe_address_bit(app, window):
+def test_master_type_labels_show_address_bit_7_value(app, window):
+  # Not the delimiter values 0x02/0x01 of v1.1.x: the master bit is 0x80 of the address
   texts = [window._cb_master.itemText(i) for i in range(window._cb_master.count())]
-  assert texts[0].startswith("Primary") and texts[1].startswith("Secondary")
-  assert all("bit 7" in t and "0x0" not in t for t in texts)
+  assert texts == ["Primary (0x80)", "Secondary (0x00)"]
+  assert "bit 7" in window._cb_master.toolTip()
   assert "delimiter 0x01" not in window._cb_master.toolTip()
 
 
@@ -636,3 +637,32 @@ def test_save_log_dialog_opens_in_logs_folder(app, window, tmp_path, monkeypatch
   assert os.path.dirname(seen["path"]) == str(logs)
   assert os.path.basename(seen["path"]).startswith("hart_log_")
   assert logs.is_dir()
+
+
+def test_left_panel_squeezes_button_gaps_before_scrolling(window, app):
+  """A window up to 39 px (13 button gaps x 3 px) too short for the left panel
+  closes the gaps between the command buttons, as v1.1.x did, instead of scrolling."""
+  window.show()
+  app.processEvents()
+  scroll = window._left_scroll
+  natural = scroll.widget().layout().minimumSize().height()
+  chrome = window.height() - scroll.viewport().height()
+  window.resize(window.width(), natural - 30 + chrome)
+  app.processEvents()
+  assert scroll.viewport().height() == natural - 30         # precondition
+  assert scroll.verticalScrollBar().maximum() == 0
+  grp = window._grp_commands
+  buttons = sorted((b for b in grp.findChildren(sim.QPushButton)), key=lambda b: b.y())
+  assert all(b.height() == 22 for b in buttons)               # buttons keep their height
+  assert buttons[-1].geometry().bottom() < grp.height()       # nothing cut off
+
+
+def test_left_panel_gets_its_preferred_width(window, app):
+  window.resize(3000, 860)          # offscreen fonts: the tabs need more than 1482 px
+  window.show()
+  app.processEvents()
+  window._fit_left_panel(avail_height=5000)       # no vertical scroll bar taking width
+  app.processEvents()
+  assert window._left_scroll.verticalScrollBar().maximum() == 0
+  left = window._left_scroll.widget()
+  assert left.width() == min(left.sizeHint().width(), left.maximumWidth())

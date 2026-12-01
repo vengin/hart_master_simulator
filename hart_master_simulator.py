@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
   QMessageBox, QTableWidget, QTableWidgetItem, QHeaderView, QProgressBar,
   QStyledItemDelegate
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize
 from PyQt5.QtGui import (QFont, QColor, QPalette, QTextCursor, QFontDatabase,
                          QTextBlockFormat)
 
@@ -1259,6 +1259,31 @@ class ScenarioTableWidget(QTableWidget):
     self._last_w = vw
 
 
+class LeftPanel(QWidget):
+  """Left column. It may get up to `squeeze` px less height than its layout
+  wants: the gaps between the command buttons close up (as in v1.1.x, whose
+  860 px window was that much too short) before the scroll area around it
+  starts to scroll."""
+  def __init__(self):
+    super().__init__()
+    self.squeeze = 0
+
+  def minimumSizeHint(self):
+    s = super().minimumSizeHint()
+    return QSize(s.width(), max(s.height() - self.squeeze, 0))
+
+
+class LeftPanelScroll(QScrollArea):
+  """Scroll area that asks for the panel's own width (QScrollArea's default
+  hint is narrower, and the splitter then gave the panel only its minimum)."""
+  def sizeHint(self):
+    s = super().sizeHint()
+    panel = self.widget()
+    if panel is None:
+      return s
+    return QSize(panel.sizeHint().width() + 2 * self.frameWidth(), s.height())
+
+
 # --- MAIN WINDOW ------------------------------------------------------------
 
 class HartMasterSim(QMainWindow):
@@ -1338,7 +1363,7 @@ class HartMasterSim(QMainWindow):
     root.addWidget(splitter)
 
     # Left panel
-    left = QWidget()
+    left = LeftPanel()
     left.setMaximumWidth(340)
     left.setMinimumWidth(280)
     left_layout = QVBoxLayout(left)
@@ -1350,9 +1375,11 @@ class HartMasterSim(QMainWindow):
     left_layout.addWidget(self._build_commands_panel())
     left_layout.addWidget(self._build_autopoll_panel())
     left_layout.addStretch()
+    cmd_layout = self._grp_commands.layout()
+    left.squeeze = (cmd_layout.count() - 1) * cmd_layout.spacing()   # the button gaps
 
     # The command buttons are taller than a laptop screen: scroll vertically
-    left_scroll = self._left_scroll = QScrollArea()
+    left_scroll = self._left_scroll = LeftPanelScroll()
     left_scroll.setWidget(left)
     left_scroll.setWidgetResizable(True)
     left_scroll.setFrameShape(QFrame.NoFrame)
@@ -1415,7 +1442,8 @@ class HartMasterSim(QMainWindow):
 
     layout.addWidget(QLabel("Master type"), 2, 0)
     self._cb_master = QComboBox()
-    self._cb_master.addItems(["Primary (addr bit 7 = 1)", "Secondary (addr bit 7 = 0)"])
+    # Value of address byte bit 7 (short labels: the combo sets the panel width)
+    self._cb_master.addItems(["Primary (0x80)", "Secondary (0x00)"])
     self._cb_master.setToolTip(
       "The master type is bit 7 of the (first) address byte:\n"
       "1 = primary master, 0 = secondary master.\n"
