@@ -28,19 +28,20 @@ from hart_master_simulator import (UNIT_CODES, response_code_text,   # noqa: E40
                                    DEVICE_STATUS_BITS, KNOWN_MANUFACTURERS_16)
 import scenarios as SCN                                           # noqa: E402
 
-TOOL = "HART Master Simulator v1.1.10"
+TOOL = "HART Master Simulator v1.2.0"
 
 # --------------------------------------------------------------- doc settings
 DOC = {
   "number": "BUOS-HTR-001",
   "rev": "A",
-  "date": "2026-11-17",
+  "date": "2026-12-01",
   "title": "HART Communication Functional Test Report",
   "subtitle": "HART command request/response record – unit functional testing, firmware V{fw}",
   "status": "Released for review",
   "phase": "Verification – unit functional test (BUOS-TP-001)",
   "tuv_items": "To be assigned",
   "author_role": "Author (Firmware / Test)",
+  "author_name": "Anton Makarevich",
 }
 
 OLD = {"number": "BUOS-HWAS-001", "date": "2026-11-12",
@@ -674,7 +675,7 @@ def replace_text(part_element, mapping):
       for a, b in mapping.items():
         t.text = t.text.replace(a, b)
 
-def prepare_template(path, fw, log_name, log_sha):
+def prepare_template(path, fw, log_name):
   d = docx.Document(path)
   mapping = {OLD["number"]: DOC["number"], OLD["date"]: DOC["date"],
              OLD["title"]: DOC["title"]}
@@ -703,12 +704,12 @@ def prepare_template(path, fw, log_name, log_sha):
     if key in vals:
       set_cell(row.cells[1], vals[key])
   set_cell(appr.rows[1].cells[0], DOC["author_role"])
-  set_cell(appr.rows[1].cells[1], "")
+  set_cell(appr.rows[1].cells[1], DOC["author_name"])
   set_cell(hist.rows[1].cells[0], DOC["rev"])
   set_cell(hist.rows[1].cells[1], DOC["date"])
   set_cell(hist.rows[1].cells[2],
            f"Initial release for review. Generated from test log {log_name} "
-           f"(SHA-256 {log_sha[:16]}…) with firmware V{fw}.")
+           f"with firmware V{fw}.")
   set_cell(hist.rows[1].cells[3], "")
 
   # Drop everything after the "Contents" heading (keep the final sectPr)
@@ -752,6 +753,190 @@ def set_cell(cell, text):
     extra._p.getparent().remove(extra._p)
 
 
+# --------------------------------------------------------------- embedded file
+# The log is embedded the way Word does it with Insert > Object > Create from
+# File > Display as icon: an OLE "Package" object (a compound file holding the
+# file bytes in its \x01Ole10Native stream) shown by an EMF icon picture.
+ENDCHAIN, FREE, FATSECT, NOSTREAM = 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
+PACKAGE_CLSID = bytes.fromhex("0c00030000000000c000000000000046")  # {0003000C-...-46}
+# \x01CompObj and \x03ObjInfo exactly as Word writes them for a package
+PACKAGE_COMPOBJ = bytes.fromhex(
+  "0100feff030a0000ffffffff0c00030000000000c0000000000000460c0000004f4c45205061636b"
+  "6167650000000000080000005061636b61676500f439b271000000000000000000000000")
+PACKAGE_OBJINFO = bytes.fromhex("400003000100")
+ICON_EMF = os.path.join(HERE, "embedded_file_icon.emf")    # Word's package icon
+
+
+def compound_file(streams, clsid):
+  """Minimal MS-CFB v3 file: the given (name, bytes) streams under the root."""
+  SS, MS, CUTOFF = 512, 64, 4096
+  pad = lambda b, n: b + b"\0" * (-len(b) % n)
+  mini, mfat, entries = b"", [], []
+  for name, data in streams:            # small streams live in the mini stream
+    if len(data) < CUTOFF:
+      k = -(-len(data) // MS)
+      start = len(mini) // MS if k else ENDCHAIN
+      mfat += [len(mini) // MS + i + 1 for i in range(k - 1)] + [ENDCHAIN] * bool(k)
+      mini += pad(data, MS)
+      entries.append([name, start, len(data)])
+    else:
+      entries.append([name, None, len(data)])
+  nd = -(-(len(streams) + 1) // 4)                       # 4 entries per sector
+  nmf = -(-len(mfat) * 4 // SS)
+  nms = -(-len(mini) // SS)
+  nbig = sum(-(-len(d) // SS) for _n, d in streams if len(d) >= CUTOFF)
+  nfat = 1
+  while nfat * SS // 4 < nfat + nd + nmf + nms + nbig:
+    nfat += 1
+  assert nfat <= 109, "file too large for a header-only DIFAT"
+  fat, sectors = [], []
+  def alloc(blob, mark=None):
+    first, k = len(fat), max(1, -(-len(blob) // SS))
+    fat.extend([mark] * k if mark else [first + i + 1 for i in range(k - 1)] + [ENDCHAIN])
+    sectors.append(pad(blob, SS) if blob else b"\0" * SS)
+    return first
+  alloc(b"\0" * SS * nfat, FATSECT)                     # placeholder, filled below
+  dir_at = len(fat)
+  fat.extend([dir_at + i + 1 for i in range(nd - 1)] + [ENDCHAIN])
+  sectors.append(None)                                   # directory, filled below
+  mfat += [FREE] * (-len(mfat) % (SS // 4))
+  mfat_at = alloc(b"".join(struct.pack("<I", x) for x in mfat)) if mfat else ENDCHAIN
+  mini_at = alloc(mini) if mini else ENDCHAIN
+  for e, (_n, data) in zip(entries, streams):
+    if e[1] is None:
+      e[1] = alloc(data)
+  fat += [FREE] * (nfat * SS // 4 - len(fat))
+  # directory: children of the root as a balanced tree (red-black valid: the
+  # deepest level red when it is not full, everything else black)
+  order = sorted(range(len(entries)), key=lambda i: (len(entries[i][0]),
+                                                     entries[i][0].upper()))
+  links = {}
+  def tree(lo, hi, depth):
+    if lo >= hi:
+      return NOSTREAM, depth
+    mid = (lo + hi) // 2
+    left, dl = tree(lo, mid, depth + 1)
+    right, dr = tree(mid + 1, hi, depth + 1)
+    links[order[mid]] = [left, right, depth]
+    return order[mid] + 1, max(dl, dr)
+  top, maxd = tree(0, len(order), 0)
+  full = len(order) == (1 << (maxd)) - 1
+  def dirent(name, typ, color, left, right, child, start, size, cls=b"\0" * 16):
+    n = name.encode("utf-16-le")
+    return (n + b"\0" * (64 - len(n)) + struct.pack("<HBBIII", len(n) + 2, typ, color,
+            left, right, child) + cls + b"\0" * 20 + struct.pack("<IQ", start, size))
+  d = dirent("Root Entry", 5, 1, NOSTREAM, NOSTREAM, top, mini_at, len(mini), clsid)
+  for i, (name, start, size) in enumerate(entries):
+    left, right, depth = links[i]
+    red = not full and depth == maxd - 1
+    d += dirent(name, 2, 0 if red else 1, left, right, NOSTREAM, start, size)
+  empty = b"\0" * 64 + struct.pack("<HBBIII", 0, 0, 0, NOSTREAM, NOSTREAM, NOSTREAM) + b"\0" * 48
+  d += empty * (nd * 4 - len(entries) - 1)
+  sectors[1] = d
+  fatb = b"".join(struct.pack("<I", x) for x in fat)
+  sectors[0] = fatb
+  difat = list(range(nfat)) + [FREE] * (109 - nfat)
+  head = (bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 16
+          + struct.pack("<HHHHH6xIIIIIIIII", 0x3E, 3, 0xFFFE, 9, 6, 0, nfat, dir_at, 0,
+                        CUTOFF, mfat_at, nmf, ENDCHAIN, 0)
+          + struct.pack("<109I", *difat))
+  return head + b"".join(sectors)
+
+
+def ole_package(path):
+  """Compound file of an OLE Package object holding the file at `path`. Only the
+  file name is stored as label and path, no local directory."""
+  name = os.path.basename(path)
+  a = name.encode("mbcs" if os.name == "nt" else "latin-1", "replace") + b"\0"
+  w = lambda s: struct.pack("<I", len(s)) + s.encode("utf-16-le")
+  data = open(path, "rb").read()
+  native = (struct.pack("<H", 2) + a + a + struct.pack("<HHI", 0, 3, len(a)) + a
+            + struct.pack("<I", len(data)) + data + w(name) + w(name) + w(name))
+  return compound_file([("\x01Ole10Native", struct.pack("<I", len(native)) + native),
+                        ("\x01CompObj", PACKAGE_COMPOBJ),
+                        ("\x03ObjInfo", PACKAGE_OBJINFO)], PACKAGE_CLSID)
+
+
+def icon_emf(label):
+  """Word's package icon picture with `label` as the caption (two lines, the
+  second clipped to the icon width, as Word draws it)."""
+  emf = open(ICON_EMF, "rb").read()
+  recs, o = [], 0
+  while o < len(emf):
+    typ, size = struct.unpack_from("<II", emf, o)
+    recs.append(bytearray(emf[o:o + size]))
+    o += size
+  texts = [r for r in recs if struct.unpack_from("<I", r)[0] == 84]       # EXTTEXTOUTW
+  width, ref_y = {}, []
+  for r in texts:
+    n, offs = struct.unpack_from("<II", r, 44)
+    s = bytes(r[offs:offs + 2 * n]).decode("utf-16-le")
+    width.update(zip(s, struct.unpack_from(f"<{n}i", r, struct.unpack_from("<I", r, 72)[0])))
+    ref_y.append(struct.unpack_from("<i", r, 40)[0])
+  box = struct.unpack_from("<i", texts[0], 64)[0] - 1          # clip rectangle right
+  w = lambda s: sum(width.get(ch, 6) for ch in s)
+  cut = max((i + 1 for i, ch in enumerate(label) if ch in "_ -.(" and w(label[:i + 1]) <= box),
+            default=len(label))
+  lines = [label] if w(label) <= box or cut >= len(label) else [label[:cut], label[cut:]]
+  def text_rec(tmpl, s, y):
+    x = max(0, (box - w(s)) // 2)
+    sb = s.encode("utf-16-le")
+    sb += b"\0" * (-len(sb) % 4)
+    r = bytearray(tmpl[:76])
+    struct.pack_into("<4i", r, 8, x, y, min(x + w(s) - 1, box), y + 12)
+    struct.pack_into("<2iII", r, 36, x, y, len(s), 76)
+    struct.pack_into("<I", r, 72, 76 + len(sb))
+    r += sb + struct.pack(f"<{len(s)}i", *(width.get(ch, 6) for ch in s))
+    struct.pack_into("<I", r, 4, len(r))
+    return r
+  out = []
+  for r in recs:
+    typ = struct.unpack_from("<I", r)[0]
+    if typ == 84:
+      if r is texts[0]:
+        out += [text_rec(r, s, y) for s, y in zip(lines, ref_y)]
+      continue
+    if typ == 70 and len(r) > 40:                      # GDI comment with the old label
+      body = (label + "\0").encode("utf-16-le")
+      body += b"\0" * (-len(body) % 4)
+      r = bytearray(struct.pack("<III", 70, 12 + len(body), len((label + "\0")) * 2) + body)
+    out.append(r)
+  struct.pack_into("<II", out[0], 48, sum(map(len, out)), len(out))
+  return b"".join(out)
+
+
+def embed_file(doc, paragraph, path):
+  """Insert `path` into `paragraph` as an embedded file shown as an icon."""
+  from docx.opc.constants import RELATIONSHIP_TYPE as RT
+  from docx.opc.packuri import PackURI
+  from docx.opc.part import Part
+  from docx.oxml import parse_xml
+  pkg, part = doc.part.package, doc.part
+  ole = Part(PackURI(pkg.next_partname("/word/embeddings/oleObject%d.bin")),
+             "application/vnd.openxmlformats-officedocument.oleObject", ole_package(path), pkg)
+  pic = Part(PackURI(pkg.next_partname("/word/media/image%d.emf")), "image/x-emf",
+             icon_emf(os.path.basename(path)), pkg)
+  rid_ole, rid_pic = part.relate_to(ole, RT.OLE_OBJECT), part.relate_to(pic, RT.IMAGE)
+  paragraph._p.append(parse_xml(
+    '<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+    'xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    '<w:object w:dxaOrig="1532" w:dyaOrig="991">'
+    '<v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" o:preferrelative="t" '
+    'path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f"><v:stroke joinstyle="miter"/>'
+    '<v:formulas><v:f eqn="if lineDrawn pixelLineWidth 0"/><v:f eqn="sum @0 1 0"/>'
+    '<v:f eqn="sum 0 0 @1"/><v:f eqn="prod @2 1 2"/><v:f eqn="prod @3 21600 pixelWidth"/>'
+    '<v:f eqn="prod @3 21600 pixelHeight"/><v:f eqn="sum @0 0 1"/><v:f eqn="prod @6 1 2"/>'
+    '<v:f eqn="prod @7 21600 pixelWidth"/><v:f eqn="sum @8 21600 0"/>'
+    '<v:f eqn="prod @7 21600 pixelHeight"/><v:f eqn="sum @10 21600 0"/></v:formulas>'
+    '<v:path o:extrusionok="f" gradientshapeok="t" o:connecttype="rect"/>'
+    '<o:lock v:ext="edit" aspectratio="t"/></v:shapetype>'
+    '<v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:79.2pt;height:50.4pt" o:ole="">'
+    f'<v:imagedata r:id="{rid_pic}" o:title=""/></v:shape>'
+    '<o:OLEObject Type="Embed" ProgID="Package" ShapeID="_x0000_i1025" DrawAspect="Icon" '
+    f'ObjectID="_1000000001" r:id="{rid_ole}"/></w:object></w:r>'))
+
+
 # --------------------------------------------------------------- content
 def desc_blocks(text):
   """Re-flow the hard-wrapped scenario description into paragraphs/bullets."""
@@ -783,6 +968,11 @@ def first(steps, pred):
 def build(args):
   log_sha = hashlib.sha256(open(args.log, "rb").read()).hexdigest()
   log_name = os.path.basename(args.log)
+  m = re.match(r"hart_log_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)", log_name)
+  if not m:
+    sys.exit(f"cannot read the recording time from the log file name {log_name!r} "
+             "(expected hart_log_YYYYMMDD_HHMMSS...)")
+  rec_date, rec_time = "-".join(m.group(1, 2, 3)), ":".join(m.group(4, 5))
   scns, meta, nlines = parse_log(args.log)
   steps = [st for s in scns for st in s["steps"]]
   by_cmd = {}
@@ -799,7 +989,7 @@ def build(args):
   n_pass = sum(1 for st in steps if st["result"].startswith("PASS"))
   n_fail = len(steps) - n_pass
 
-  d = prepare_template(args.template, args.fw, log_name, log_sha)
+  d = prepare_template(args.template, args.fw, log_name)
   B = Builder(d)
   B.toc()
   B.page_break()
@@ -814,7 +1004,7 @@ def build(args):
   B.para(f"The test was run with the {TOOL} (Ectron in-house HART master) in \"Run All\" mode: "
          f"{len(scns)} automatic test scenarios, {len(steps)} request/response transactions, "
          f"{len(cmds)} different command numbers. All frames in this document are copied from "
-         f"the raw test log ({log_name}); the log itself is reproduced in Appendix A.")
+         f"the raw test log ({log_name}); the log file itself is embedded in Appendix A.")
   B.para("The device identity read during the test is in Section 4, the results summary in "
          "Section 5, the command-by-command record in Section 6 and the scenario-by-scenario "
          "record in Section 7. Section 8 lists what this test does not cover.")
@@ -827,9 +1017,9 @@ def build(args):
     ("R4", "HCF_SPEC-151 Common Practice Command Specification", "HART 7"),
     ("R5", "HCF_SPEC-183 Common Tables Specification (units, classification codes)", "HART 7"),
     ("R6", "BUOS-TP-001 Verification & Validation Test Plan", "Draft B, 2026-11-12"),
-    ("R7", f"Test log {log_name}", f"Recorded 2026-11-16 05:11; SHA-256 {log_sha}"),
+    ("R7", f"Test log {log_name}", f"Recorded {rec_date} {rec_time}; SHA-256 {log_sha}"),
     ("R8", f"{TOOL}, scenario definitions scenarios.py (repository hart_master_simulator)",
-     "v1.1.10"),
+     TOOL.rsplit(" ", 1)[1]),
   ], [720, 6624, 2736])
   B.heading("1.2  Terms", 2)
   for t in [
@@ -842,8 +1032,9 @@ def build(args):
     "RC: response code, first status byte of a response. Status: field device status, second "
     "status byte.",
     "PV, SV, TV, QV: primary, secondary, tertiary, quaternary dynamic variable.",
-    "Transaction ID Sxx-Tnnn: scenario xx, step nnn of the test log. Every frame in this "
-    "document carries this ID; it is the same in Sections 6, 7 and Appendix A.",
+    "Transaction ID Sxx-Tnnn: scenario xx, step nnn of the test log (step [nnn] after the "
+    "line \"SCENARIO xx START\" in the log file of Appendix A). Every frame in this document "
+    "carries this ID; it is the same in Sections 6 and 7.",
     "Universal / Common Practice: HART command classes defined in R3 / R4.",
   ]:
     B.bullet(t)
@@ -861,7 +1052,7 @@ def build(args):
                        "1200 bit/s, 8 data bits, odd parity, 1 stop bit"),
     ("Run mode", "Run All – automatic scenarios in sequence, no operator action"),
     ("Scenarios run", f"{len(scns)} of {len(scns) + 3} (see Section 8 for the 3 manual ones)"),
-    ("Test date", "2026-11-16, start 05:11 (from the log file name)"),
+    ("Test date", f"{rec_date}, start {rec_time} (from the log file name)"),
     ("Raw evidence", f"{log_name}\n{nlines} lines\nSHA-256 {log_sha}"),
   ], [2880, 7200], label_col=True)
   B.para("The SHA-256 hash identifies the log file this report was generated from. Any change "
@@ -943,8 +1134,12 @@ def build(args):
   add_ident(50)
   B.caption(4, "DUT identification as read over HART")
   B.table(["Parameter", "Value", "Source"], ident, [3240, 4680, 2160], label_col=True)
-  B.para(f"The software revision reported by Command 0 (27) matches the firmware under test, "
-         f"V{args.fw}.")
+  sw_rev = resp_of(c0)[6]
+  fw_ok = args.fw.split(".")[-1].lstrip("0") == str(sw_rev)
+  B.para(f"The software revision reported by Command 0 ({sw_rev}) "
+         + ("matches" if fw_ok else "DOES NOT MATCH") + f" the firmware under test, V{args.fw}.")
+  if not fw_ok:
+    print(f"WARNING: Command 0 software revision {sw_rev} does not match --fw {args.fw}")
 
   # ---------------------------------------------------------------- 5
   B.heading("5  Results summary", 1)
@@ -1027,7 +1222,6 @@ def build(args):
                "behaviour for this request.", after=60)
       if st["info"]:
         B.source("Test tool note: " + st["info"])
-      B.source(f"Source: {log_name}, lines {st['line']}–{st.get('end_line', st['line'])}")
     B.caption(6, f"All Command {c} transactions")
     rows = [(st["id"], st["label"], variant(st),
              "–" if st["rc"] is None else str(st["rc"]),
@@ -1040,8 +1234,8 @@ def build(args):
   B.page_break()
   B.heading("7  Scenario record", 1)
   B.para("The scenarios in the order they were run. The purpose text is the scenario "
-         "description from the test tool. The frames of every step are in Appendix A; "
-         "decoded examples are in Section 6.")
+         "description from the test tool. The frames of every step are in the test log "
+         "embedded in Appendix A; decoded examples are in Section 6.")
   descs = {int(k.split(" ")[0]): v.get("description", "") for k, v in SCN.SCENARIOS.items()}
   for s in scns:
     B.heading(f"7.{s['seq']}  Scenario {s['no']} – {s['title']}", 2)
@@ -1057,7 +1251,7 @@ def build(args):
             for st in s["steps"]]
     B.table(["ID", "Step", "Cmd", "Variant", "RC", "Status", "Result"], rows,
             [1080, 3240, 540, 1980, 500, 720, 2020], size=15)
-    B.source(f"Test tool verdict: {s['done']}. Source: {log_name}, from line {s['line']}")
+    B.source(f"Test tool verdict: {s['done']}.")
 
   # ---------------------------------------------------------------- 8
   B.heading("8  Limitations and open items", 1)
@@ -1071,7 +1265,7 @@ def build(args):
      "251 (\"None\"). RC 7 cannot be produced, so the write-protect behaviour of the write "
      "commands is not tested. All write commands were accepted with RC 0.",
      "Open – not applicable unless write protection is added"),
-    ("HTR-OI-02", "Manual scenarios not run",
+    ("HTR-OI-02", "Power Cycle (manual) scenarios not run",
      "Scenarios that need an operator to power-cycle the DUT were skipped in Run All mode: "
      + meta["skipped"] + ". Not covered: Cold Start bit per master after power-up; "
      "non-volatile storage of message, tag, descriptor, date, final assembly number, long "
@@ -1095,16 +1289,12 @@ def build(args):
   # ---------------------------------------------------------------- App A
   B.page_break()
   B.heading("Appendix A  Test log transcript", 1)
-  B.para(f"All {len(steps)} transactions of {log_name}, unchanged, in the order they were "
-         "run. TX = request from the test tool, RX = response from the DUT.")
-  for s in scns:
-    B.heading(f"A.{s['seq']}  Scenario {s['no']} – {s['title']}", 2)
-    rows = []
-    for st in s["steps"]:
-      rows.append((st["id"], f"{st['label']}\n{st['result']}", "TX", sp(st["tx"])))
-      rows.append(("", "", "RX", sp(st["rx"]) if st["rx"] else "(no response)"))
-    B.table(["ID", "Step / tool verdict", "Dir", "Frame (hex)"], rows,
-            [1000, 3000, 520, 5560], mono_cols=(3,), size=14)
+  B.para(f"Here is the full test log {log_name} with all {len(steps)} transactions, "
+         "unchanged (double-click the icon to open it). Its SHA-256 hash is given in "
+         "Section 2.")
+  p = B.para()
+  p.alignment = 1                                   # centred
+  embed_file(d, p, args.log)
 
   # drop the template's figures: they are no longer referenced by the body
   xml = d.element.xml
@@ -1122,7 +1312,7 @@ def main():
   ap.add_argument("--log", required=True)
   ap.add_argument("--template", default=os.path.join(
       HERE, "BUOS-HWAS-001_HWArchitecture_RevA_2026-11-12.docx"))
-  ap.add_argument("--fw", default="2.27")
+  ap.add_argument("--fw", default="2.30")
   ap.add_argument("--out", default=None)
   a = ap.parse_args()
   if not a.out:
