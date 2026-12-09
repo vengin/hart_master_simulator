@@ -32,9 +32,9 @@ TOOL = "HART Master Simulator v1.2.0"
 
 # --------------------------------------------------------------- doc settings
 DOC = {
-  "number": "BUOS-HTR-001",
+  "number": "BUOS-FTR-001",
   "rev": "A",
-  "date": "2026-12-01",
+  "date": "2026-12-09",
   "title": "HART Communication Functional Test Report",
   "subtitle": "HART command request/response record – unit functional testing, firmware V{fw}",
   "status": "Released for review",
@@ -1087,11 +1087,14 @@ def build(args):
          "Units are HART unit codes (R5). The \"Variant\" column of the transaction tables "
          "gives the address mode (short n / long / broadcast), the master (P primary, "
          "S secondary) and the number of request preambles.")
+  full = [st["id"] for st in steps if st["rxf"] and st["rxf"]["pre"] in (5, 8)]
   B.para("Responses carry one preamble byte fewer than the number set in the DUT "
          "(Command 0 byte 12 / Command 59): 4 bytes received for the setting 5, 7 for the "
          "setting 8. This is consistent with the receiving HART modem losing the first character "
-         "while it detects the carrier (typical FSK modem behaviour); a receiver needs only 2 "
-         "preambles to synchronise (R2), so the frames are valid.")
+         "while it detects the carrier (typical FSK modem behaviour)"
+         + (f"; in {len(full)} responses ({', '.join(full)}) the full count was received"
+            if full else "")
+         + ". A receiver needs only 2 preambles to synchronise (R2), so the frames are valid.")
   B.para("Every checksum in the log was re-computed by the report generator, independently "
          f"of the test tool: {n_rx} of {n_rx} response checksums are valid"
          + ("" if not cs_bad_rx else f" EXCEPT {', '.join(cs_bad_rx)}")
@@ -1260,12 +1263,12 @@ def build(args):
   ual010 = [st for st in steps if "UAL010" in st["label"]]
   cold = ual010 and ual010[0]["status"] is not None and ual010[0]["status"] & 0x20
   oi = [
-    ("HTR-OI-01", "Write protection (RC 7 \"In write-protect mode\")",
+    ("FTR-OI-01", "Write protection (RC 7 \"In write-protect mode\")",
      "The BUOS does not implement write protection: Command 15 reports write protect code "
      "251 (\"None\"). RC 7 cannot be produced, so the write-protect behaviour of the write "
      "commands is not tested. All write commands were accepted with RC 0.",
      "Open – not applicable unless write protection is added"),
-    ("HTR-OI-02", "Power Cycle (manual) scenarios not run",
+    ("FTR-OI-02", "Power Cycle (manual) scenarios not run",
      "Scenarios that need an operator to power-cycle the DUT were skipped in Run All mode: "
      + meta["skipped"] + ". Not covered: Cold Start bit per master after power-up; "
      "non-volatile storage of message, tag, descriptor, date, final assembly number, long "
@@ -1273,13 +1276,28 @@ def build(args):
      "across a power cycle.", "Open – run scenarios 15, 18, 19 and issue as an addendum"),
   ]
   if not cold:
-    oi.append(("HTR-OI-03", "Cold Start bit (UAL010)",
-               f"Steps {', '.join(s['id'] for s in ual010)} passed in the test tool, but the "
-               "DUT was not power-cycled before the run, so the Cold Start bit (0x20) was "
-               f"never set (status 0x{ual010[0]['status']:02X}). The cold start behaviour is "
-               "therefore not demonstrated by this log. Covered by HTR-OI-02 (scenario 15).",
-               "Open – together with HTR-OI-02"))
-  oi.append(("HTR-OI-%02d" % (len(oi) + 1), "Command 54 classification",
+    seen = [st for st in steps if st["status"] is not None and st["status"] & 0x20]
+    st_txt = f"0x{ual010[0]['status']:02X}"
+    if seen:
+      masters = {}
+      for st in seen:
+        m = "primary" if st["txf"]["addr"][0] & 0x80 else "secondary"
+        masters.setdefault(m, []).append(st["id"])
+      where = " and ".join(f"{', '.join(ids)} ({m} master)" for m, ids in masters.items())
+      why = (f"The Cold Start bit (0x20) was set only in {where}. It was clear in the "
+             f"later responses to the same master, so at UAL010 the status "
+             f"was {st_txt}. The log does not show when the DUT was last powered up, so "
+             "the cold start behaviour of both masters after a power cycle is not "
+             "demonstrated")
+    else:
+      why = ("The DUT was not power-cycled before the run, so the Cold Start bit (0x20) "
+             f"was never set (status {st_txt}). The cold start behaviour is therefore not "
+             "demonstrated by this log")
+    oi.append(("FTR-OI-03", "Cold Start bit (UAL010)",
+               f"Steps {', '.join(s['id'] for s in ual010)} passed in the test tool. "
+               f"{why}. Covered by FTR-OI-02 (scenario 15).",
+               "Open – together with FTR-OI-02"))
+  oi.append(("FTR-OI-%02d" % (len(oi) + 1), "Command 54 classification",
              "Command 54 reports classification 0 (\"Not classified\") for all device "
              "variables. This is the device's design value, recorded for information.",
              "Information"))
