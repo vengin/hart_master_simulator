@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 import hart_master_simulator as sim  # noqa: E402
-from scenarios import SCENARIOS  # noqa: E402
+from lib.scenarios import SCENARIOS  # noqa: E402
 from fake_slave import FakeSlave, UNIQUE_ADDR, make_gated  # noqa: E402
 
 
@@ -76,7 +76,7 @@ def test_gui_shows_failure_reason(app, window):
 
 
 def test_gui_common_practice_tab_sends_encoded_requests(app, window, monkeypatch):
-  from hart_cp import CP_COMMANDS
+  from lib.hart_cp import CP_COMMANDS
   sent, logged = [], []
   monkeypatch.setattr(window, "_send_command", lambda c, d=b"", l="": sent.append((c, d)))
   monkeypatch.setattr(window, "_log_info", lambda m, *a, **k: logged.append(m))

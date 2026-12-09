@@ -21,8 +21,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 import hart_master_simulator as sim  # noqa: E402
-from hart_codec import encode_packed_ascii, decode_packed_ascii  # noqa: E402
-from scenarios import SCENARIOS  # noqa: E402
+from lib.hart_codec import encode_packed_ascii, decode_packed_ascii  # noqa: E402
+from lib.scenarios import SCENARIOS  # noqa: E402
 from fake_slave import FakeSlave, UNIQUE_ADDR  # noqa: E402
 
 _REAL_TX_TIME = sim.frame_tx_time_s

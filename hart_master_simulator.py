@@ -20,10 +20,10 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize
 from PyQt5.QtGui import (QFont, QColor, QPalette, QTextCursor, QFontDatabase,
                          QTextBlockFormat)
 
-from scenarios import SCENARIOS
-from hart_codec import encode_packed_ascii, decode_packed_ascii
-from hart_rc import CMD_RESPONSE_CODES, SINGLE_DEFINITION
-from hart_cp import (CP_COMMANDS, CP_DECODERS, TRANSFER_FUNCTIONS, encode_cp_request,
+from lib.scenarios import SCENARIOS
+from lib.hart_codec import encode_packed_ascii, decode_packed_ascii
+from lib.hart_rc import CMD_RESPONSE_CODES, SINGLE_DEFINITION
+from lib.hart_cp import (CP_COMMANDS, CP_DECODERS, TRANSFER_FUNCTIONS, encode_cp_request,
                      fmt_float)
 
 # --- HART PROTOCOL CONSTANTS ------------------------------------------------
@@ -884,7 +884,7 @@ LOG_AUTO_BAND_BG = "#14213d"
 #   retries / retry_delay int / float resend while there is no response
 #   manual               str          no frame: ask the operator, wait for OK
 #   restore              bool         teardown step: still runs after ABORT or an
-#                                     operator Cancel (scenarios.RESTORE_FROM)
+#                                     operator Cancel (lib/scenarios.py RESTORE_FROM)
 #
 # A ref is bytes, a saved name, or (name, start, end) for a slice of it.
 # Steps with any expect_*/save_as key are strict: silence is always a failure.

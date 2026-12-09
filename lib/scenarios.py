@@ -18,7 +18,7 @@
 #   operator Cancel, see RESTORE_FROM). A scenario with "manual_only"
 #   needs an operator and is skipped by RUN ALL.
 
-from hart_codec import encode_packed_ascii, encode_date, encode_latin1
+from lib.hart_codec import encode_packed_ascii, encode_date, encode_latin1
 
 # Device Status bits (Field Device Status byte)
 ST_CONFIG_CHANGED = 0x40

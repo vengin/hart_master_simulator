@@ -23,10 +23,10 @@ from docx.shared import Pt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from hart_codec import decode_packed_ascii                       # noqa: E402
+from lib.hart_codec import decode_packed_ascii                    # noqa: E402
 from hart_master_simulator import (UNIT_CODES, response_code_text,   # noqa: E402
                                    DEVICE_STATUS_BITS, KNOWN_MANUFACTURERS_16)
-import scenarios as SCN                                           # noqa: E402
+from lib import scenarios as SCN                                  # noqa: E402
 
 TOOL = "HART Master Simulator v1.2.0"
 

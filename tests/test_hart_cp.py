@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-import hart_cp as cp
+from lib import hart_cp as cp
 from hart_master_simulator import UNIT_CODES, decode_response
 
 
