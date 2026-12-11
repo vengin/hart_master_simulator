@@ -133,3 +133,74 @@ def test_worker_error_unsticks(app, window):
   tab.refresh()
   _wait_idle(app, tab)
   assert "Port not open" in tab.status_text()
+
+
+# --- Edit dialog and writes (Task 5, MVP: ID panel) ---------------------------
+
+from lib.device_model import plan_writes  # noqa: E402
+from lib.device_tab import IdDialog  # noqa: E402
+from lib.hart_codec import decode_packed_ascii  # noqa: E402
+
+
+def _edited(app, tab, edits):
+  tab.apply_edits(edits)
+  _wait_idle(app, tab)
+
+
+def test_edit_descriptor_writes_and_rereads(app, window):
+  slave = FakeSlave()
+  tab = _refreshed(app, window, slave)
+  _edited(app, tab, {"tag": "BEUS_MM1", "descriptor": "new desc", "date": (2026, 11, 9)})
+  assert decode_packed_ascii(slave.ram["desc"]).rstrip() == "NEW DESC"
+  assert tab.field_text("descriptor") == "NEW DESC"
+  assert tab.status_text().startswith("Cmd18: OK · ")
+  assert "11/11 OK" in tab.status_text()
+  assert [c for c, _ in slave.log].count(18) == 1
+
+
+def test_write_protected_device_shows_rc7(app, window):
+  slave = FakeSlave(write_protect=True)
+  tab = _refreshed(app, window, slave)
+  _edited(app, tab, {"final_assembly": 9})
+  assert tab.status_text().startswith("Cmd19: RC 7 ")
+  assert tab.field_text("final_assembly") == "7"
+
+
+def test_edit_before_refresh_is_refused(app, window):
+  _connect(window, FakeSlave())
+  tab = window._device_tab
+  tab.apply_edits({"final_assembly": 1})
+  assert tab.status_text() == "No long address yet - press Refresh"
+  assert window._worker._queue.empty()
+
+
+def test_bad_text_is_not_written(app, window):
+  slave = FakeSlave()
+  tab = _refreshed(app, window, slave)
+  _edited(app, tab, {"long_tag": "€"})
+  assert tab.status_text().startswith("Not written: Long Tag")
+  assert 22 not in [c for c, _ in slave.log]
+
+
+def test_unchanged_id_dialog_plans_no_writes(app, window):
+  tab = _refreshed(app, window, FakeSlave())
+  assert plan_writes(tab.state, IdDialog(tab.state).values()) == []
+
+
+def test_id_dialog_values_and_limits(app, window):
+  tab = _refreshed(app, window, FakeSlave())
+  d = IdDialog(tab.state)
+  assert [d.fields[k].maxLength() for k in ("tag", "descriptor", "message", "long_tag")] == [8, 16, 32, 32]
+  d.fields["descriptor"].setText("new desc")
+  d.fields["final_assembly"].setValue(42)
+  values = d.values()
+  assert values["descriptor"] == "new desc" and values["final_assembly"] == 42
+  assert values["date"] == (2026, 11, 9)
+
+
+def test_id_dialog_leaves_unknown_fields_out(app, window):
+  slave = FakeSlave()
+  orig = slave._command
+  slave._command = lambda cmd, data, master: (64, b"") if cmd == 16 else orig(cmd, data, master)
+  tab = _refreshed(app, window, slave)
+  assert "final_assembly" not in IdDialog(tab.state).values()

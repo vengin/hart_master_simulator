@@ -4,16 +4,20 @@ the Microflex "HART Device Host" (ID, HART, Rev, Status | Loop, PV-QV).
 The tab never touches the port. It asks the main window to send requests
 (labels "DEV ...", see lib/device_model.READS) and gets every "DEV" reply back
 through on_reply(). Refresh reads Cmd0 with the main window's address, then
-the other commands as long frames to the address Cmd0 returned.
+the other commands as long frames to the address Cmd0 returned. The ID panel's
+Edit... dialog writes the changed groups (Cmd18/17/19/22), then re-reads.
 """
 import math
 from datetime import datetime
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QDate
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
-                             QLabel, QPushButton, QProgressBar, QScrollArea, QFrame)
+                             QLabel, QPushButton, QProgressBar, QScrollArea, QFrame,
+                             QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox,
+                             QDateEdit)
 
-from lib.device_model import DeviceState, READS, FIELDS, apply_reply, display
+from lib.device_model import (DeviceState, READS, FIELDS, WRITE_LABELS, apply_reply, display,
+                              plan_writes, result_text)
 
 BIG_STYLE = "font-size: 24px;"
 
@@ -33,6 +37,8 @@ class DeviceTab(QWidget):
     self._pending = {}          # label -> command of the requests not answered yet
     self._ok = 0                # reads of the current Refresh with data
     self._first_fail = None     # first failing read of the current Refresh
+    self._prefix = ""           # write results shown before the Refresh result
+    self._write_results = []    # results of the writes in flight
     self._labels = {}           # field key -> value QLabel
     self._build()
     self._render()
@@ -64,7 +70,7 @@ class DeviceTab(QWidget):
       [("Type", "type"), ("Manufacturer", "manufacturer")],
       [("Tag", "tag")], [("Descriptor", "descriptor")], [("Date", "date")],
       [("Final Assembly No.", "final_assembly")], [("Message", "message")],
-      [("Long Tag", "long_tag")]])
+      [("Long Tag", "long_tag")]], edit=self._edit_id)
     left.addWidget(self._grp_id)
     left.addWidget(self._panel("HART", [
       [("Poll Address", "poll_address"), ("Host Type", "host_type")],
@@ -105,9 +111,10 @@ class DeviceTab(QWidget):
     self._labels[key] = lbl
     return lbl
 
-  def _panel(self, title, rows, big=None):
+  def _panel(self, title, rows, big=None, edit=None):
     """QGroupBox with one row per entry of `rows` (each row 1-2 (name, key)
-    pairs); `big` = "pv".."qv" adds the variable's value + unit on top."""
+    pairs); `big` = "pv".."qv" adds the variable's value + unit on top;
+    `edit` = slot of an Edit... button at the bottom right."""
     grp = QGroupBox(title)
     grid = QGridLayout(grp)
     grid.setHorizontalSpacing(10)
@@ -128,6 +135,10 @@ class DeviceTab(QWidget):
         grid.addWidget(lbl, r, 2 * i, Qt.AlignRight)
         grid.addWidget(self._value_label(key), r, 2 * i + 1)
       r += 1
+    if edit:
+      btn = QPushButton("Edit…")
+      btn.clicked.connect(edit)
+      grid.addWidget(btn, r, 3, Qt.AlignRight)
     grid.setColumnStretch(1, 1)
     grid.setColumnStretch(3, 1)
     return grp
@@ -166,7 +177,7 @@ class DeviceTab(QWidget):
     self._bar.setValue(int(min(max(pct, 0.0), 100.0)) if ok else 0)
 
   def _set_status(self, text):
-    self._lbl_status.setText(text)
+    self._lbl_status.setText(f"{self._prefix} · {text}" if self._prefix else text)
 
   def field_text(self, key: str) -> str:
     return self._labels[key].text()
@@ -193,6 +204,10 @@ class DeviceTab(QWidget):
 
   def refresh(self):
     """Read everything: Cmd0, then the rest of READS as long frames."""
+    self._prefix = ""
+    self._start_refresh()
+
+  def _start_refresh(self):
     self._drop_queued("DEV ")
     self._pending.clear()
     self._ok, self._first_fail = 0, None
@@ -222,6 +237,9 @@ class DeviceTab(QWidget):
       reason = ""
     if usable:
       self.state.device_status = parsed.get("st2")
+    if WRITE_LABELS.get(cmd) == parsed.get("_label"):
+      self._on_write_reply(cmd, parsed, usable, reason)
+      return
     ok = apply_reply(self.state, cmd, parsed.get("payload", b"") if usable else b"", reason)
     if ok:
       self._ok += 1
@@ -241,6 +259,42 @@ class DeviceTab(QWidget):
       self._set_status(text + (f" ({self._first_fail})" if self._first_fail else ""))
     self._render()
 
+  def _on_write_reply(self, cmd, parsed, usable, reason):
+    if usable:
+      self._write_results.append(result_text(cmd, parsed["st1"], parsed.get("status_text", "")))
+    else:
+      self._write_results.append(result_text(cmd, None, reason))
+    if not self._pending:                     # last write answered: re-read
+      self._prefix = " · ".join(self._write_results)
+      self._start_refresh()
+
+  def apply_edits(self, edits: dict):
+    """Write the groups of `edits` that differ from the device, then Refresh."""
+    self._prefix = ""
+    if self.state.unique_id is None:
+      self._set_status("No long address yet - press Refresh")
+      return
+    try:
+      writes = plan_writes(self.state, edits)
+    except ValueError as e:
+      self._set_status(f"Not written: {e}")
+      return
+    if not writes:
+      self._set_status("Nothing changed")
+      return
+    self._drop_queued("DEV ")
+    self._pending.clear()
+    self._write_results = []
+    for cmd, data, label in writes:
+      if not self._request(cmd, data, label, self.state.unique_id):
+        return
+    self._set_status("Writing...")
+
+  def _edit_id(self):
+    dlg = IdDialog(self.state, self)
+    if dlg.exec_() == QDialog.Accepted:
+      self.apply_edits(dlg.values())
+
   def on_worker_error(self, msg: str):
     """The worker failed a request without a reply (e.g. port closed)."""
     if self._pending:
@@ -253,3 +307,58 @@ class DeviceTab(QWidget):
   def on_disconnected(self):
     self._pending.clear()
     self._set_status("Disconnected")
+
+
+PACKED_TIP = "Packed ASCII: A-Z, 0-9, space, punctuation (stored upper case)"
+
+
+class IdDialog(QDialog):
+  """Edit the ID panel: Tag, Descriptor, Date (Cmd18), Message (Cmd17), Final
+  Assembly No. (Cmd19), Long Tag (Cmd22). values() leaves out the fields the
+  device gave no value for, unless the user changed them."""
+
+  def __init__(self, state: DeviceState, parent=None):
+    super().__init__(parent)
+    self.setWindowTitle("Edit ID")
+    v = state.values
+    self.fields = {}
+    for key, max_len, tip in (("tag", 8, PACKED_TIP), ("descriptor", 16, PACKED_TIP),
+                              ("message", 32, PACKED_TIP), ("long_tag", 32, "Latin-1 text")):
+      le = QLineEdit(v.get(key, ""))
+      le.setMaxLength(max_len)
+      le.setToolTip(tip)
+      self.fields[key] = le
+    date = QDateEdit()
+    date.setCalendarPopup(True)
+    date.setDisplayFormat("yyyy-MM-dd")
+    date.setDateRange(QDate(1900, 1, 1), QDate(2155, 12, 31))
+    date.setDate(QDate(*v["date"]) if "date" in v else QDate.currentDate())
+    self.fields["date"] = date
+    fan = QSpinBox()
+    fan.setRange(0, 0xFFFFFF)
+    fan.setValue(v.get("final_assembly", 0))
+    self.fields["final_assembly"] = fan
+
+    form = QFormLayout(self)
+    for key, name in (("tag", "Tag"), ("descriptor", "Descriptor"), ("date", "Date"),
+                      ("message", "Message"), ("final_assembly", "Final Assembly No."),
+                      ("long_tag", "Long Tag")):
+      form.addRow(name, self.fields[key])
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(self.accept)
+    buttons.rejected.connect(self.reject)
+    form.addRow(buttons)
+    self._known = set(v)
+    self._initial = self._current()
+
+  def _current(self) -> dict:
+    out = {k: w.text() for k, w in self.fields.items() if isinstance(w, QLineEdit)}
+    d = self.fields["date"].date()
+    out["date"] = (d.year(), d.month(), d.day())
+    out["final_assembly"] = self.fields["final_assembly"].value()
+    return out
+
+  def values(self) -> dict:
+    """Field key -> value, for the plan_writes() of the device model."""
+    cur = self._current()
+    return {k: val for k, val in cur.items() if k in self._known or val != self._initial[k]}
