@@ -138,6 +138,8 @@ def apply_reply(state: DeviceState, cmd: int, payload: bytes, status_text: str) 
     for k in keys:
       state.values.pop(k, None)
       state.missing[k] = reason
+    if cmd == 0:
+      state.unique_id = None      # no device answered: writes must not go to the old one
     return False
   got = PARSERS[cmd](p)
   absent = f"not in the Cmd0 reply ({len(p)} bytes)" if cmd == 0 else f"not in the Cmd{cmd} reply"

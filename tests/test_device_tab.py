@@ -204,3 +204,52 @@ def test_id_dialog_leaves_unknown_fields_out(app, window):
   slave._command = lambda cmd, data, master: (64, b"") if cmd == 16 else orig(cmd, data, master)
   tab = _refreshed(app, window, slave)
   assert "final_assembly" not in IdDialog(tab.state).values()
+
+
+# --- final review fixes ---------------------------------------------------------
+
+def test_id_dialog_unset_date_is_not_written(app, window):
+  slave = FakeSlave()
+  slave.ram["date"] = bytes(3)                # 00 00 00: no valid calendar date
+  tab = _refreshed(app, window, slave)
+  assert plan_writes(tab.state, IdDialog(tab.state).values()) == []
+  d = IdDialog(tab.state)
+  d.fields["message"].setText("NEW MESSAGE")
+  assert [c for c, _, _ in plan_writes(tab.state, d.values())] == [17]
+
+
+def test_late_reply_of_an_earlier_refresh_is_ignored(app, window):
+  tab = window._device_tab
+  sent = []
+  tab._send = lambda cmd, data, label, uid: sent.append(label) or True
+  tab.refresh()
+  tab.refresh()
+  assert len(sent) == 2
+  tab.on_reply({"error": "No response", "_label": sent[0]})
+  assert tab.busy()
+  assert tab.status_text() == "Reading..."
+
+
+def test_scenario_start_stops_device_traffic(app, window):
+  tab = window._device_tab
+  tab._send = lambda cmd, data, label, uid: True
+  drops = []
+  tab._drop_queued = lambda prefix: drops.append(prefix) or 0
+  tab.refresh()
+  assert tab.busy()
+  drops.clear()
+  window._set_run_buttons(True)
+  assert drops == ["DEV "]
+  assert not tab.busy()
+  assert tab.status_text() == "Stopped: scenario run"
+
+
+def test_failed_cmd0_forgets_the_long_address(app, window):
+  tab = _refreshed(app, window, FakeSlave())
+  assert tab.state.unique_id is not None
+  window._spin_addr.setValue(9)               # no device at address 9
+  tab.refresh()
+  _wait_idle(app, tab)
+  assert tab.state.unique_id is None
+  tab.apply_edits({"final_assembly": 1})
+  assert tab.status_text() == "No long address yet - press Refresh"

@@ -2728,6 +2728,9 @@ class HartMasterSim(QMainWindow):
     self._btn_scenario_abort.setEnabled(running)
     for wd in self._run_locked_widgets:
       wd.setEnabled(not running)
+    if running:
+      # The run needs the bus to itself: no Device tab requests between its steps
+      self._device_tab.abort("scenario run")
 
   # --- running ---
 

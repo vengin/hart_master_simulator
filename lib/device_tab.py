@@ -16,8 +16,8 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGr
                              QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox,
                              QDateEdit)
 
-from lib.device_model import (DeviceState, READS, FIELDS, WRITE_LABELS, apply_reply, display,
-                              plan_writes, result_text)
+from lib.device_model import (DeviceState, READS, FIELDS, apply_reply, display, plan_writes,
+                              result_text)
 
 BIG_STYLE = "font-size: 24px;"
 
@@ -39,6 +39,7 @@ class DeviceTab(QWidget):
     self._first_fail = None     # first failing read of the current Refresh
     self._prefix = ""           # write results shown before the Refresh result
     self._write_results = []    # results of the writes in flight
+    self._seq = 0               # number of the current Refresh / write sequence
     self._labels = {}           # field key -> value QLabel
     self._build()
     self._render()
@@ -197,13 +198,23 @@ class DeviceTab(QWidget):
 
   # -- traffic ------------------------------------------------------------
 
-  def _request(self, cmd, data, label, unique_id) -> bool:
+  def _request(self, cmd, data, label, unique_id, is_write=False) -> bool:
+    """Send one request of the current sequence. The label gets the sequence
+    number, so a late reply to an earlier Refresh / write (already on the
+    bus when it was dropped) is never taken for the new request."""
+    label = f"{label} #{self._seq}"
     if not self._send(cmd, data, label, unique_id):
       self._pending.clear()
       self._set_status("Not connected" if not self._is_connected() else f"{label}: not sent")
       return False
-    self._pending[label] = cmd
+    self._pending[label] = (cmd, is_write)
     return True
+
+  def _new_sequence(self):
+    """Forget the requests of the previous Refresh / write sequence."""
+    self._drop_queued("DEV ")
+    self._pending.clear()
+    self._seq += 1
 
   def refresh(self):
     """Read everything: Cmd0, then the rest of READS as long frames."""
@@ -211,8 +222,7 @@ class DeviceTab(QWidget):
     self._start_refresh()
 
   def _start_refresh(self):
-    self._drop_queued("DEV ")
-    self._pending.clear()
+    self._new_sequence()
     self._ok, self._first_fail = 0, None
     cmd, label = READS[0]
     if self._request(cmd, b"", label, None):
@@ -221,9 +231,10 @@ class DeviceTab(QWidget):
 
   def on_reply(self, parsed: dict):
     """A "DEV" reply (or failure) from the main window's reply handler."""
-    cmd = self._pending.pop(parsed.get("_label", ""), None)
-    if cmd is None:
+    entry = self._pending.pop(parsed.get("_label", ""), None)
+    if entry is None:
       return                                  # not (any more) waited for
+    cmd, is_write = entry
     usable = ("error" not in parsed and parsed.get("cs_ok") and parsed.get("is_ack")
               and parsed.get("complete") and not parsed.get("comm_error")
               and parsed.get("cmd") == cmd)
@@ -240,7 +251,7 @@ class DeviceTab(QWidget):
       reason = ""
     if usable:
       self.state.device_status = parsed.get("st2")
-    if WRITE_LABELS.get(cmd) == parsed.get("_label"):
+    if is_write:
       self._on_write_reply(cmd, parsed, usable, reason)
       return
     ok = apply_reply(self.state, cmd, parsed.get("payload", b"") if usable else b"", reason)
@@ -285,11 +296,10 @@ class DeviceTab(QWidget):
     if not writes:
       self._set_status("Nothing changed")
       return
-    self._drop_queued("DEV ")
-    self._pending.clear()
+    self._new_sequence()
     self._write_results = []
     for cmd, data, label in writes:
-      if not self._request(cmd, data, label, self.state.unique_id):
+      if not self._request(cmd, data, label, self.state.unique_id, is_write=True):
         return
     self._set_status("Writing...")
 
@@ -297,6 +307,14 @@ class DeviceTab(QWidget):
     dlg = IdDialog(self.state, self)
     if dlg.exec_() == QDialog.Accepted:
       self.apply_edits(dlg.values())
+
+  def abort(self, reason: str):
+    """Stop the running sequence (a scenario needs the bus to itself)."""
+    self._drop_queued("DEV ")
+    if self._pending:
+      self._pending.clear()
+      self._prefix = ""
+      self._set_status(f"Stopped: {reason}")
 
   def on_worker_error(self, msg: str):
     """The worker failed a request without a reply (e.g. port closed)."""
@@ -335,7 +353,8 @@ class IdDialog(QDialog):
     date.setCalendarPopup(True)
     date.setDisplayFormat("yyyy-MM-dd")
     date.setDateRange(QDate(1900, 1, 1), QDate(2155, 12, 31))
-    date.setDate(QDate(*v["date"]) if "date" in v else QDate.currentDate())
+    device_date = QDate(*v["date"]) if "date" in v else QDate()
+    date.setDate(device_date if device_date.isValid() else QDate.currentDate())
     self.fields["date"] = date
     fan = QSpinBox()
     fan.setRange(0, 0xFFFFFF)
@@ -352,6 +371,8 @@ class IdDialog(QDialog):
     buttons.rejected.connect(self.reject)
     form.addRow(buttons)
     self._known = set(v)
+    if not device_date.isValid():       # e.g. 00 00 00: the calendar cannot show it,
+      self._known.discard("date")       # so an untouched date keeps the device's bytes
     self._initial = self._current()
 
   def _current(self) -> dict:

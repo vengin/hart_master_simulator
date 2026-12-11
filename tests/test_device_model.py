@@ -229,3 +229,10 @@ def test_result_text():
   assert dm.result_text(18, 0, "No command-specific error") == "Cmd18: OK"
   assert dm.result_text(34, 64, "Command not implemented") == "Cmd34: RC 64 Command not implemented"
   assert dm.result_text(34, None, "No response") == "Cmd34: No response"
+
+
+def test_failed_cmd0_clears_the_long_address():
+  s = DeviceState()
+  apply_reply(s, 0, C0, "")
+  assert apply_reply(s, 0, b"", "No response") is False
+  assert s.unique_id is None
