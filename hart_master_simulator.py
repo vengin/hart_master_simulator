@@ -21,6 +21,10 @@ from PyQt5.QtGui import (QFont, QColor, QPalette, QTextCursor, QFontDatabase,
                          QTextBlockFormat)
 
 from lib.scenarios import SCENARIOS
+try:                                   # Windows taskbar button progress (Qt 5 only)
+  from PyQt5.QtWinExtras import QWinTaskbarButton
+except ImportError:
+  QWinTaskbarButton = None
 from lib.hart_codec import encode_packed_ascii, decode_packed_ascii
 from lib.hart_rc import CMD_RESPONSE_CODES, SINGLE_DEFINITION
 from lib.hart_cp import (CP_COMMANDS, CP_DECODERS, TRANSFER_FUNCTIONS, encode_cp_request,
@@ -1037,6 +1041,56 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
   return True, reason
 
 
+class TaskbarProgress:
+  """Scenario-run progress on the window's taskbar button (Windows 7+).
+  Green while running, red once a step failed, yellow when aborted.
+  A no-op where QtWinExtras is not available."""
+  RANGE = 1000
+
+  def __init__(self, window):
+    self._button = QWinTaskbarButton(window) if QWinTaskbarButton else None
+    self._progress = None
+    self._window = window
+
+  def attach(self):
+    """Call once the window is shown (it needs the native window handle)."""
+    if self._button is None or self._progress is not None:
+      return
+    handle = self._window.windowHandle()
+    if handle is None:
+      return
+    self._button.setWindow(handle)
+    self._progress = self._button.progress()
+    self._progress.setRange(0, self.RANGE)
+
+  def start(self):
+    if self._progress is None:
+      return
+    self._progress.reset()
+    self._progress.resume()
+    self._progress.setVisible(True)
+
+  def set_fraction(self, fraction: float):
+    if self._progress is not None:
+      self._progress.setValue(round(max(0.0, min(1.0, fraction)) * self.RANGE))
+
+  def failed(self):
+    if self._progress is not None:
+      self._progress.stop()            # red
+
+  def finish(self, passed: bool, aborted: bool = False):
+    """PASS hides the bar; FAIL stays red, ABORT yellow until the next run."""
+    if self._progress is None:
+      return
+    if aborted:
+      self._progress.pause()           # yellow
+    elif passed:
+      self._progress.setVisible(False)
+    else:
+      self.set_fraction(1.0)
+      self._progress.stop()
+
+
 class ScenarioRunner(QThread):
   """Executes a scenario step list sequentially on the serial port."""
   step_started  = pyqtSignal(int, str, str)       # step_idx, label, note
@@ -1329,6 +1383,7 @@ class HartMasterSim(QMainWindow):
     self._run_all_active = False
     self._run_all_results = []
     self._run_all_title = "RUN ALL"
+    self._taskbar = TaskbarProgress(self)
     self._session_log = []
 
     self._build_ui()
@@ -2727,6 +2782,7 @@ class HartMasterSim(QMainWindow):
 
     self._scenario_progress.setMaximum(len(steps))
     self._scenario_progress.setValue(0)
+    self._update_taskbar(0)
     self._set_run_buttons(True)
     self._lbl_scenario_summary.setText(f"Running: {name}")
     self._scenario_runner.start()
@@ -2791,14 +2847,25 @@ class HartMasterSim(QMainWindow):
     self._lbl_run_all_summary.setVisible(True)
     self._update_run_all_summary()
 
+    self._taskbar.start()
     self._set_run_buttons(True)
     self._advance_run_all()
+
+  def _update_taskbar(self, steps_done: int = 0):
+    """Overall batch progress: finished scenarios + share of the current one."""
+    total = max(self._run_all_total, 1)
+    finished = self._run_all_ok + self._run_all_fail
+    steps = len(getattr(self, "_active_steps", []) or []) if self._run_all_current else 0
+    part = steps_done / steps if steps else 0.0
+    self._taskbar.set_fraction((finished + part) / total)
 
   def _update_run_all_summary(self, final: bool = False, aborted: bool = False):
     """Overall verdict: PASS only if every scenario ran with zero failed steps."""
     title = getattr(self, "_run_all_title", "RUN ALL")
     done = self._run_all_ok + self._run_all_fail
     total = self._run_all_total
+    if aborted or final:
+      self._taskbar.finish(passed=self._run_all_fail == 0, aborted=aborted)
     if aborted:
       text = (f"{title}: ABORTED - {done}/{total} scenarios run, "
               f"{self._run_all_ok} PASS, {self._run_all_fail} FAIL")
@@ -2998,6 +3065,9 @@ class HartMasterSim(QMainWindow):
 
   def _on_scenario_step_result(self, idx: int, ok: bool, reason: str):
     self._scenario_progress.setValue(idx + 1)
+    self._update_taskbar(idx + 1)
+    if not ok:
+      self._taskbar.failed()
     step_def = self._active_step(idx)
     if ok:
       if step_def.get("expect_no_response") or reason.startswith("silent"):
@@ -3048,6 +3118,8 @@ class HartMasterSim(QMainWindow):
 
   def _on_scenario_step_error(self, idx: int, label: str, msg: str):
     self._scenario_progress.setValue(idx + 1)
+    self._update_taskbar(idx + 1)
+    self._taskbar.failed()
     self._set_step_cell(idx, 2, "✗ ERR", "#f87171", msg)
     self._log_info(f"  Step {idx+1} IO error: {msg}", color=LOG_RX_ERR_COLOR)
     self._scenario_hints.append(f"  ⚠ Step {idx+1} IO error: {msg}\n")
@@ -3081,6 +3153,7 @@ class HartMasterSim(QMainWindow):
 
   def showEvent(self, event):
     super().showEvent(event)
+    self._taskbar.attach()
     if not self._left_fitted:
       self._left_fitted = True
       QTimer.singleShot(0, self._fit_left_panel)   # after the first layout pass
