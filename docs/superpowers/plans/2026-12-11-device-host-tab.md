@@ -10,6 +10,14 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-11-device-host-tab-design.md`
 
+## MVP scope (user request, 2026-12-11)
+
+Build the MVP first; the rest stays in this plan as phase 2.
+
+- **In:** Task 1; Task 2; Task 3 limited to Cmd17/18/19/22 (`build_write`, `plan_writes` with the groups 18, 17, 19, 22, `result_text`, `packed_ascii_ok`); Task 4 (overview + Refresh, no Live checkbox); Task 5 limited to the ID panel's Edit… (`IdDialog`, `apply_edits`) with `setMaxLength` only — bad characters are reported by `build_write`'s `ValueError` in the status line instead of validators; Task 7.
+- **Phase 2:** Live and everything else in Task 6 (incl. Refresh on first show after connect); HART / PV / Variable Assignments dialogs and the writes Cmd6, 34, 35, 44, 47, 49, 51, 59; `PackedAsciiValidator` / `Latin1Validator`.
+- Tests of the deferred parts are dropped from the MVP tasks; Review Focus lines 2 (`test_unchanged_dialogs_plan_no_writes` for `IdDialog` only), 4 (`test_refresh_twice_counts_once`, `test_worker_error_unsticks` move into Task 4) and 1 stay; line 3 (Cmd6) and the validator part of line 5 move to phase 2.
+
 ## Global Constraints
 
 - No new dependencies. 2-space indentation, like the existing files.
