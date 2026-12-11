@@ -31,7 +31,8 @@ C12-C22, C38, C42). It also acts as the serial port given to ScenarioRunner.
 writes return RC 7).
 
 Process data commands (Cmd1/2/3/8/9/14/15/48) return fixed, layout-correct
-values so the Universal Command Conformance scenario can run offline.
+values so the Universal Command Conformance scenario can run offline
+(Cmd3: loop current and Device Variables 0-3 as PV-QV).
 
 Common Practice commands follow the BUOS firmware: Cmd33/41/44/48/49/50/54/59
 implemented; Device Variables 0-3 with the fixed mapping PV-QV = 0-3;
@@ -124,7 +125,7 @@ class FakeSlave:
       "loop": 1,
       "ccc": 0,
       "ccflag": 0,
-      "tag": bytes([0x08, 0x55, 0x53, 0x7C, 0xD3, 0x71]),   # packed "BUOS_481"
+      "tag": bytes([0x08, 0x55, 0x53, 0x7C, 0xD3, 0x71]),   # packed "BEUS_MM1"
       "desc": bytes(range(1, 13)),
       "date": bytes([9, 11, 126]),
       "msg": bytes(range(40, 64)),
@@ -294,8 +295,9 @@ class FakeSlave:
       return 0, bytes([PV_UNITS]) + _f(PV_VALUE)
     if cmd == 2:
       return 0, _f(LOOP_MA) + _f(PERCENT)
-    if cmd == 3:
-      return 0, _f(LOOP_MA) + bytes([PV_UNITS]) + _f(PV_VALUE)
+    if cmd == 3:                             # loop current + PV, SV, TV, QV
+      return 0, _f(LOOP_MA) + b"".join(bytes([DEV_VARS[n][0]]) + _f(DEV_VARS[n][1])
+                                       for n in range(4))
     if cmd == 8:
       return 0, bytes([CLASS[n] for n in range(4)])
     if cmd == 9:

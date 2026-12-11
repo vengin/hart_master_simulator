@@ -28,6 +28,7 @@ except ImportError:
 from lib.hart_codec import encode_packed_ascii, decode_packed_ascii
 from lib.hart_rc import CMD_RESPONSE_CODES, SINGLE_DEFINITION
 from lib.hart_tables import UNIT_CODES, DEVICE_STATUS_BITS, ALARM_SELECTION, WRITE_PROTECT
+from lib.device_tab import DeviceTab
 from lib.hart_cp import (CP_COMMANDS, CP_DECODERS, TRANSFER_FUNCTIONS, encode_cp_request,
                      fmt_float)
 
@@ -1414,6 +1415,9 @@ class HartMasterSim(QMainWindow):
     self._tabs.addTab(self._build_common_practice_tab(), "Common Practice")
     self._tabs.addTab(self._build_custom_tab(), "Custom Frame")
     self._tabs.addTab(self._build_timing_tab(), "Timing / Stats")
+    self._device_tab = DeviceTab(self._send_device, self._worker.drop_queued,
+                                 self._master_type, lambda: self._connected)
+    self._tabs.addTab(self._device_tab, "Device")
     self._tabs.setUsesScrollButtons(True)
     right_layout.addWidget(self._tabs)
     splitter.addWidget(right)
@@ -1426,7 +1430,7 @@ class HartMasterSim(QMainWindow):
     self._run_locked_widgets = [
       self._cb_port, self._btn_refresh, self._spin_preambles, self._cb_master,
       self._spin_timeout, self._grp_address, self._grp_commands,
-      self._grp_autopoll, self._cp_tab, self._custom_tab,
+      self._grp_autopoll, self._cp_tab, self._custom_tab, self._device_tab,
     ]
 
   def _build_connection_panel(self):
@@ -1902,6 +1906,7 @@ class HartMasterSim(QMainWindow):
       self._lbl_conn_status.setStyleSheet("color: #4caf50;")
       self._show_connected_status()
       self._log_info(f"Connected to {port}")
+      self._device_tab.on_connected()
 
   def _do_disconnect(self):
     self._stop_autopoll()
@@ -1914,6 +1919,7 @@ class HartMasterSim(QMainWindow):
     self._lbl_conn_status.setStyleSheet("color: #f44336;")
     self._status_bar.showMessage("Disconnected")
     self._log_info("Disconnected")
+    self._device_tab.on_disconnected()
 
   def _flash_button(self, btn: QPushButton, ms: int = 150):
     """Highlight btn for `ms` milliseconds (QSS: QPushButton[flash="true"])."""
@@ -1941,20 +1947,32 @@ class HartMasterSim(QMainWindow):
     return True
 
   def _send_command(self, cmd: int, data: bytes = b"", label: str = "",
-                    corrupt_cs: bool = False):
+                    corrupt_cs: bool = False) -> bool:
+    """Queue a request to the address selected on the left; True if queued."""
     if not self._can_send():
-      return
+      return False
     use_long = self._cb_addr_mode.currentIndex() == 1
     unique_id = self._get_unique_id() if use_long else None
     if use_long and unique_id is None:
       self._log_info("Long address mode: no valid unique ID (5 hex bytes) - send Cmd0 in "
                      "short mode to learn it, or enter it", color=LOG_RX_ERR_COLOR)
-      return
+      return False
     self._worker.queue_command(
       self._spin_addr.value(), cmd, data,
       use_long=use_long, unique_id=unique_id, label=label or f"CMD {cmd}",
       corrupt_cs=corrupt_cs,
     )
+    return True
+
+  def _send_device(self, cmd: int, data: bytes, label: str, unique_id: bytes | None) -> bool:
+    """Device tab requests: unique_id None = the address selected on the left
+    (Cmd0), else a long frame to that address. True if queued."""
+    if unique_id is None:
+      return self._send_command(cmd, data, label)
+    if not self._can_send():
+      return False
+    self._worker.queue_command(0, cmd, data, use_long=True, unique_id=unique_id, label=label)
+    return True
 
   def _get_unique_id(self) -> bytes | None:
     """Long address: the Unique ID field if filled in, else the learned one.
@@ -2107,6 +2125,11 @@ class HartMasterSim(QMainWindow):
     return LOG_AUTO_BAND_BG if n % 2 else None
 
   def _on_response(self, parsed: dict):
+    self._handle_response(parsed)
+    if parsed.get("_label", "").startswith("DEV "):
+      self._device_tab.on_reply(parsed)
+
+  def _handle_response(self, parsed: dict):
     if "error" in parsed:
       self._log_info(f"⚠  {parsed.get('_label', '')} - {parsed['error']}", color=LOG_RX_ERR_COLOR)
       return
@@ -2176,6 +2199,7 @@ class HartMasterSim(QMainWindow):
 
   def _on_error(self, msg: str):
     self._log_info(f"ERROR: {msg}", color=LOG_RX_ERR_COLOR)
+    self._device_tab.on_worker_error(msg)
 
 
   # -- Log helpers --------------------------------------------------------
