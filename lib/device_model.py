@@ -3,13 +3,15 @@
 DeviceState holds what the tab knows about the connected device: one value per
 field key (filled from the replies of the read commands in READS) and, for the
 fields without a value, the reason why. display() turns a field into the text
-and tooltip the tab shows.
+and tooltip the tab shows. plan_writes() turns the values of an Edit dialog
+into the write requests for the groups that changed.
 """
 import math
 import struct
 from dataclasses import dataclass, field
 
-from lib.hart_codec import decode_packed_ascii
+from lib.hart_codec import (decode_packed_ascii, encode_packed_ascii, encode_date,
+                            encode_latin1)
 from lib.hart_cp import TRANSFER_FUNCTIONS
 from lib.hart_tables import (UNIT_CODES, DEVICE_STATUS_BITS, ALARM_SELECTION,
                              WRITE_PROTECT, PHYSICAL_SIGNALING)
@@ -210,3 +212,120 @@ def display(state: DeviceState, key: str, master_type: str = "primary") -> tuple
   if key == "loop_mode":
     return ("Enabled" if v else "Disabled"), ""
   return str(v), ""
+
+
+# ----------------------------------------------------------------- writes
+WRITE_LABELS = {
+  17: "DEV Cmd17 - Write Message",
+  18: "DEV Cmd18 - Write Tag/Descriptor/Date",
+  19: "DEV Cmd19 - Write Final Assembly Number",
+  22: "DEV Cmd22 - Write Long Tag",
+}
+
+# Field keys written together, in send order
+WRITE_GROUPS = [
+  (18, ("tag", "descriptor", "date")),
+  (17, ("message",)),
+  (19, ("final_assembly",)),
+  (22, ("long_tag",)),
+]
+
+PACKED_KEYS = ("tag", "descriptor", "message")
+
+
+def packed_ascii_ok(text: str) -> bool:
+  """True if HART Packed ASCII can hold the text (upper-cased: 0x20-0x5F)."""
+  return all(0x20 <= ord(ch) <= 0x5F for ch in text.upper())
+
+
+def _packed(text: str, max_chars: int, name: str) -> str:
+  text = text.rstrip()
+  if len(text) > max_chars:
+    raise ValueError(f"{name}: at most {max_chars} characters")
+  if not packed_ascii_ok(text):
+    bad = "".join(sorted({ch for ch in text if not packed_ascii_ok(ch)}))
+    raise ValueError(f"{name}: Packed ASCII cannot hold {bad!r} (A-Z, 0-9, space, punctuation)")
+  return text
+
+
+def _u24(n: int, name: str) -> bytes:
+  if not 0 <= n <= 0xFFFFFF:
+    raise ValueError(f"{name}: 0 to 16777215")
+  return n.to_bytes(3, "big")
+
+
+def _cmd18(tag, descriptor, date):
+  year, month, day = date
+  if not 1900 <= year <= 2155:
+    raise ValueError("Date: year 1900 to 2155")
+  return (encode_packed_ascii(_packed(tag, 8, "Tag"), 6)
+          + encode_packed_ascii(_packed(descriptor, 16, "Descriptor"), 12)
+          + encode_date(day, month, year))
+
+
+def _cmd22(long_tag):
+  long_tag = long_tag.rstrip()
+  if len(long_tag) > 32:
+    raise ValueError("Long Tag: at most 32 characters")
+  try:
+    long_tag.encode("latin-1")
+  except UnicodeEncodeError:
+    raise ValueError("Long Tag: Latin-1 characters only") from None
+  return encode_latin1(long_tag, 32)
+
+
+ENCODERS = {
+  17: lambda message: encode_packed_ascii(_packed(message, 32, "Message"), 24),
+  18: _cmd18,
+  19: lambda n: _u24(n, "Final Assembly No."),
+  22: _cmd22,
+}
+
+
+def build_write(cmd: int, *values) -> bytes:
+  """Request data of a write command. Raises ValueError on bad input."""
+  if cmd not in ENCODERS:
+    raise ValueError(f"Cmd{cmd}: not a write of the Device tab")
+  return ENCODERS[cmd](*values)
+
+
+def _norm(key, v):
+  """Compare form: what the device would store."""
+  if key in PACKED_KEYS:
+    return v.upper().rstrip()
+  if key == "long_tag":
+    return v.rstrip(" \x00")
+  return v
+
+
+def plan_writes(state: DeviceState, edits: dict) -> list[tuple[int, bytes, str]]:
+  """(cmd, data, label) for every write group with a field in `edits` that
+  differs from the device's value (unknown = differs). The group's other
+  fields come from `edits`, else from the device. Raises ValueError on bad
+  input or when a field of a changed group is unknown."""
+  out = []
+  for cmd, keys in WRITE_GROUPS:
+    changed = any(k in edits and (k not in state.values
+                                  or _norm(k, edits[k]) != _norm(k, state.values[k]))
+                  for k in keys)
+    if not changed:
+      continue
+    args = []
+    for k in keys:
+      if k in edits:
+        args.append(edits[k])
+      elif k in state.values:
+        args.append(state.values[k])
+      else:
+        raise ValueError(f"{k.replace('_', ' ')} unknown - press Refresh first")
+    out.append((cmd, build_write(cmd, *args), WRITE_LABELS[cmd]))
+  return out
+
+
+def result_text(cmd: int, rc: int | None, status_text: str) -> str:
+  """One write's result for the status line."""
+  if rc is None:
+    return f"Cmd{cmd}: {status_text}"
+  if rc == 0:
+    return f"Cmd{cmd}: OK"
+  return f"Cmd{cmd}: RC {rc} {status_text}"

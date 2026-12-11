@@ -151,3 +151,81 @@ def test_device_status_display():
   s = DeviceState()
   s.device_status = 0x40
   assert display(s, "device_status") == ("0x40", "Configuration changed")
+
+
+# --- writes (Task 3, MVP: Cmd17/18/19/22) -------------------------------------
+
+import pytest  # noqa: E402
+
+from lib import device_model as dm  # noqa: E402
+
+
+def test_build_write_encodings():
+  assert dm.build_write(17, "hello") == encode_packed_ascii("HELLO", 24)
+  assert dm.build_write(18, "buos_481", "some descriptor", (2026, 11, 27)) == C13
+  assert dm.build_write(19, 74565) == bytes([1, 0x23, 0x45])
+  assert dm.build_write(22, "Ectron") == b"Ectron" + b" " * 26
+
+
+@pytest.mark.parametrize("cmd,args", [
+  (17, ("x" * 33,)), (17, ("a{b",)),
+  (18, ("TOOLONGTAG", "", (2026, 1, 1))), (18, ("T", "x" * 17, (2026, 1, 1))),
+  (18, ("T", "", (1899, 1, 1))), (18, ("T", "", (2156, 1, 1))), (18, ("é", "", (2026, 1, 1))),
+  (19, (1 << 24,)), (19, (-1,)),
+  (22, ("x" * 33,)), (22, ("€",)),
+  (99, (1,)),
+])
+def test_build_write_rejects(cmd, args):
+  with pytest.raises(ValueError):
+    dm.build_write(cmd, *args)
+
+
+def test_packed_ascii_ok():
+  assert dm.packed_ascii_ok("buos_481 @[]^_ 09")
+  assert not dm.packed_ascii_ok("a{b")
+  assert not dm.packed_ascii_ok("é")
+
+
+def _id_state():
+  s = DeviceState()
+  apply_reply(s, 13, C13, "")
+  apply_reply(s, 12, C12, "")
+  apply_reply(s, 16, bytes(3), "")
+  apply_reply(s, 20, b"Ectron Back Up Overspeed Monitor", "")
+  return s
+
+
+def test_plan_writes_only_changed_groups():
+  edits = {"tag": "BUOS_481", "descriptor": "NEW DESC", "date": (2026, 11, 27),
+           "message": "BUOS HART7 SLAVE DEVICE DEMO", "final_assembly": 0,
+           "long_tag": "Ectron Back Up Overspeed Monitor"}
+  assert dm.plan_writes(_id_state(), edits) == [
+    (18, dm.build_write(18, "BUOS_481", "NEW DESC", (2026, 11, 27)),
+     "DEV Cmd18 - Write Tag/Descriptor/Date")]
+
+
+def test_plan_writes_ignores_case_and_padding():
+  edits = {"tag": "buos_481 ", "descriptor": "some descriptor", "date": (2026, 11, 27),
+           "message": "buos hart7 slave device demo", "long_tag": "Ectron Back Up Overspeed Monitor  "}
+  assert dm.plan_writes(_id_state(), edits) == []
+
+
+def test_plan_writes_order_and_labels():
+  edits = {"long_tag": "X", "final_assembly": 5, "message": "M", "date": (2026, 12, 1)}
+  plan = dm.plan_writes(_id_state(), edits)
+  assert [(c, label) for c, _, label in plan] == [
+    (18, "DEV Cmd18 - Write Tag/Descriptor/Date"), (17, "DEV Cmd17 - Write Message"),
+    (19, "DEV Cmd19 - Write Final Assembly Number"), (22, "DEV Cmd22 - Write Long Tag")]
+  assert plan[0][1] == dm.build_write(18, "BUOS_481", "SOME DESCRIPTOR", (2026, 12, 1))
+
+
+def test_plan_writes_missing_state_counts_as_changed():
+  assert [c for c, _, _ in dm.plan_writes(DeviceState(), {"final_assembly": 0})] == [19]
+  with pytest.raises(ValueError):
+    dm.plan_writes(DeviceState(), {"tag": "T"})        # descriptor and date unknown
+
+
+def test_result_text():
+  assert dm.result_text(18, 0, "No command-specific error") == "Cmd18: OK"
+  assert dm.result_text(34, 64, "Command not implemented") == "Cmd34: RC 64 Command not implemented"
+  assert dm.result_text(34, None, "No response") == "Cmd34: No response"
