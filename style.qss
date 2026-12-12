@@ -201,6 +201,16 @@ QLabel#dev_status[level="err"] {
   color: #f87171;
   border-color: #dc2626;
 }
+/* Device tab Traffic panel */
+QPlainTextEdit#dev_traffic {
+  border: 1px solid #334155;
+  border-radius: 3px;
+}
+/* scroll bar track: Qt fills the parts not styled above with a checkerboard */
+QPlainTextEdit#dev_traffic QScrollBar::add-page:vertical,
+QPlainTextEdit#dev_traffic QScrollBar::sub-page:vertical {
+  background: none;
+}
 QLabel#ok {
   color: #34d399;
 }

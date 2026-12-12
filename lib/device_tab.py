@@ -6,17 +6,19 @@ The tab never touches the port. It asks the main window to send requests
 through on_reply(). Refresh reads Cmd0 with the main window's address, then
 the other commands as long frames to the address Cmd0 returned. Live repeats
 Cmd2 + Cmd3 while the tab is shown. The ID panel's Edit... dialog writes the
-changed groups (Cmd18/17/19/22), then re-reads.
+changed groups (Cmd18/17/19/22), then re-reads. The Traffic panel shows the
+tab's own frames (main window: on_frame()).
 """
 import math
 from datetime import datetime
+from functools import reduce
 
 from PyQt5.QtCore import Qt, QDate, QTimer, QSize
 from PyQt5.QtGui import QPainter, QColor
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
                              QLabel, QPushButton, QProgressBar, QScrollArea, QFrame,
                              QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox,
-                             QDateEdit, QCheckBox, QSizePolicy)
+                             QDateEdit, QCheckBox, QSizePolicy, QPlainTextEdit)
 
 from lib.device_model import (DeviceState, READS, FIELDS, apply_reply, display, plan_writes,
                               result_text)
@@ -27,6 +29,21 @@ UNIT_STYLE = "font-family: 'Consolas', monospace; font-size: 18px; font-weight: 
 LIVE_READS = ((2, "DEV LIVE Cmd2"), (3, "DEV LIVE Cmd3"))
 # Status line colours (style.qss QLabel#dev_status[level=...]), least important first
 LEVELS = ("info", "ok", "busy", "warn", "err")
+# Traffic panel: the Frame Log's colours; lines kept
+TRAFFIC_COLORS = {"TX": "#60a5fa", "RX": "#34d399", "ERR": "#f87171"}
+TRAFFIC_LINES = 1000
+
+
+def traffic_line(direction: str, data: bytes, when: datetime):
+  """(text, colour) of one Traffic panel line: time, TX / RX and the frame
+  without its preambles. Red: an RX without data or with a wrong checksum."""
+  ts = when.strftime("%H:%M:%S.%f")[:-3]
+  frame = bytes(data).lstrip(b"\xff")
+  if not frame:
+    return f"{ts}  {direction}  (no response)", TRAFFIC_COLORS["ERR"]
+  cs_ok = reduce(lambda a, b: a ^ b, frame, 0) == 0    # checksum = XOR of the bytes before it
+  colour = TRAFFIC_COLORS["TX" if direction == "TX" else "RX" if cs_ok else "ERR"]
+  return f"{ts}  {direction}  {frame.hex(' ').upper()}", colour
 
 
 class DeviceTab(QWidget):
@@ -74,6 +91,11 @@ class DeviceTab(QWidget):
                               "about once a second at 1200 baud; pauses while another tab is shown")
     self._chk_live.toggled.connect(self._on_live_toggled)
     bar.addWidget(self._chk_live)
+    self._chk_traffic = QCheckBox("Traffic")
+    self._chk_traffic.setChecked(True)
+    self._chk_traffic.setToolTip("Show the frames of this tab (TX / RX) below the panels")
+    self._chk_traffic.toggled.connect(self._show_traffic)
+    bar.addWidget(self._chk_traffic)
     self._lbl_status = QLabel("Not read yet - press Refresh")
     self._lbl_status.setObjectName("dev_status")
     self._lbl_status.setProperty("level", "info")
@@ -81,8 +103,10 @@ class DeviceTab(QWidget):
     outer.addLayout(bar)
 
     body = QWidget()
-    cols = QHBoxLayout(body)
-    cols.setContentsMargins(0, 0, 0, 0)
+    self._body = QVBoxLayout(body)          # columns, Traffic panel, stretch
+    self._body.setContentsMargins(0, 0, 0, 0)
+    cols = QHBoxLayout()
+    self._body.addLayout(cols)
     left, right = QVBoxLayout(), QVBoxLayout()
     cols.addLayout(left, 1)
     cols.addLayout(right, 1)
@@ -104,8 +128,7 @@ class DeviceTab(QWidget):
     left.addWidget(self._panel("Status", [
       [("Last Device Variable", "last_dv"), ("Write Protect", "write_protect")],
       [("Configuration Change Count", "config_change_count")], [("Flags", "flags")],
-      [("Device Status", "device_status")], [("Extended Device Status", "ext_status")]]))
-    left.addStretch()
+      [("Device Status", "device_status")], [("Extended Device Status", "ext_status")]]), 1)
 
     right.addWidget(self._loop_panel())
     right.addWidget(self._panel("PV", [
@@ -113,9 +136,20 @@ class DeviceTab(QWidget):
       [("Lower Range", "lower_range")], [("Alarm Action", "alarm")],
       [("Transfer Function", "transfer_function")], [("Damping", "damping")],
       [("Transducer S/N", "transducer_sn")]], big="pv"))
-    for name in ("SV", "TV", "QV"):
-      right.addWidget(self._panel(name, [[("Variable", f"{name.lower()}_code")]], big=name.lower()))
-    right.addStretch()
+    for name in ("SV", "TV", "QV"):                # the last panels (Status, QV) stretch,
+      right.addWidget(self._panel(name, [[("Variable", f"{name.lower()}_code")]],
+                                  big=name.lower()), name == "QV")   # so both columns end level
+
+    self._traffic_grp = QGroupBox("Traffic")
+    lay = QVBoxLayout(self._traffic_grp)
+    self._traffic = QPlainTextEdit()
+    self._traffic.setObjectName("dev_traffic")
+    self._traffic.setReadOnly(True)
+    self._traffic.setMaximumBlockCount(TRAFFIC_LINES)
+    self._traffic.setMinimumHeight(90)
+    lay.addWidget(self._traffic)
+    self._body.addWidget(self._traffic_grp, 1)
+    self._body.addStretch(0)                # takes the space while Traffic is hidden
 
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
@@ -163,6 +197,7 @@ class DeviceTab(QWidget):
       grid.addWidget(btn, r, 3, Qt.AlignRight)
     grid.setColumnStretch(1, 1)
     grid.setColumnStretch(3, 1)
+    grid.setRowStretch(grid.rowCount(), 1)  # a taller panel keeps its rows at the top
     return grp
 
   def _loop_panel(self):
@@ -233,6 +268,21 @@ class DeviceTab(QWidget):
 
   def status_level(self) -> str:
     return self._lbl_status.property("level")
+
+  # -- Traffic panel --------------------------------------------------------
+
+  def on_frame(self, direction: str, data: bytes):
+    """A frame of this tab ("DEV" label) went out (TX) or came back (RX)."""
+    text, colour = traffic_line(direction, data, datetime.now())
+    self._traffic.appendHtml(f'<span style="color:{colour}">'
+                             f'{text.replace("  ", "&nbsp;&nbsp;")}</span>')
+
+  def traffic_lines(self) -> list:
+    return self._traffic.toPlainText().splitlines()
+
+  def _show_traffic(self, on: bool):
+    self._traffic_grp.setVisible(on)
+    self._body.setStretch(2, 0 if on else 1)
 
   def busy(self) -> bool:
     """Requests of the tab are still waiting for their reply."""

@@ -2111,6 +2111,8 @@ class HartMasterSim(QMainWindow):
       self._append_log("")
       self._log_band = self._auto_band(label)
     self._log_frame(direction, label, data, latency_ms)
+    if label.startswith("DEV "):
+      self._device_tab.on_frame(direction, data)
 
   @staticmethod
   def _auto_band(label: str):

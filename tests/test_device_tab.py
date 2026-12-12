@@ -475,3 +475,59 @@ def test_loop_percent_shown_once_in_the_bar(app, window):
   apply_reply(tab.state, 2, struct.pack(">ff", 16.75, 79.6872), "")
   tab._render()
   assert tab._bar.text() == "79.6872 % of range" and tab._bar.value() == 79
+
+
+# --- column alignment and the Traffic panel --------------------------------------------
+
+from datetime import datetime  # noqa: E402
+from functools import reduce  # noqa: E402
+
+from PyQt5.QtWidgets import QGroupBox  # noqa: E402
+
+from lib.device_tab import TRAFFIC_COLORS, traffic_line  # noqa: E402
+
+
+def _group(tab, title):
+  return next(g for g in tab.findChildren(QGroupBox) if g.title() == title)
+
+
+def _bottom(tab, widget):
+  return widget.mapTo(tab, widget.rect().bottomLeft()).y()
+
+
+def test_columns_end_at_the_same_height(app, window):
+  window.resize(1480, 860)
+  tab = _on_device_tab(window)
+  app.processEvents()
+  assert _bottom(tab, _group(tab, "Status")) == _bottom(tab, _group(tab, "QV"))
+  traffic = _group(tab, "Traffic")
+  assert traffic.isVisible()
+  assert traffic.mapTo(tab, traffic.rect().topLeft()).y() > _bottom(tab, _group(tab, "QV"))
+  tab._chk_traffic.setChecked(False)
+  app.processEvents()
+  assert not traffic.isVisible()
+  assert _bottom(tab, _group(tab, "Status")) == _bottom(tab, _group(tab, "QV"))
+
+
+def test_traffic_shows_the_device_tab_frames(app, window):
+  tab = _refreshed(app, window, FakeSlave())
+  lines = tab.traffic_lines()
+  assert len(lines) == 22
+  assert [ln.split()[1] for ln in lines[:4]] == ["TX", "RX", "TX", "RX"]
+  assert lines[0].split()[2] == "02"           # Cmd0 short frame, preambles left out
+  assert lines[2].split()[2] == "82"           # then long frames
+  window._send_command(0, b"", "CMD 0")        # other tabs' traffic is not shown
+  _pump(app, 0.3)
+  assert len(tab.traffic_lines()) == 22
+
+
+def test_traffic_line_colours(app):
+  body = bytes([0x06, 0x80, 0x00, 0x02, 0x00, 0x00])
+  good = b"\xff" * 5 + body + bytes([reduce(lambda a, b: a ^ b, body)])
+  t = datetime(2026, 12, 12, 10, 22, 5, 123000)
+  text, colour = traffic_line("RX", good, t)
+  assert text.split() == ["10:22:05.123", "RX", "06", "80", "00", "02", "00", "00", "84"]
+  assert colour == TRAFFIC_COLORS["RX"]
+  assert traffic_line("TX", good, t)[1] == TRAFFIC_COLORS["TX"]
+  assert traffic_line("RX", good[:-1] + b"\x00", t)[1] == TRAFFIC_COLORS["ERR"]
+  assert traffic_line("RX", b"", t) == ("10:22:05.123  RX  (no response)", TRAFFIC_COLORS["ERR"])
