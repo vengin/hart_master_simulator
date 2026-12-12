@@ -194,6 +194,7 @@ class DeviceTab(QWidget):
     if edit:
       btn = QPushButton("Edit…")
       btn.clicked.connect(edit)
+      self._btn_edit = btn
       grid.addWidget(btn, r, 3, Qt.AlignRight)
     grid.setColumnStretch(1, 1)
     grid.setColumnStretch(3, 1)
@@ -256,6 +257,17 @@ class DeviceTab(QWidget):
       self._lbl_status.setProperty("level", level)
       self._lbl_status.style().unpolish(self._lbl_status)   # re-apply the style sheet
       self._lbl_status.style().polish(self._lbl_status)
+    self._sync_buttons()
+
+  def _sync_buttons(self):
+    """No Refresh / Edit... while writes are going out (they would be dropped)."""
+    writing = any(kind == "write" for _, kind in self._pending.values())
+    self._btn_refresh.setEnabled(not writing)
+    self._btn_edit.setEnabled(not writing)
+
+  def on_master_type_changed(self, *_):
+    """Host Type and the Long Address tooltip follow the left panel."""
+    self._render()
 
   def field_text(self, key: str) -> str:
     return self._labels[key].text()
@@ -503,6 +515,7 @@ class DeviceTab(QWidget):
     if self._pending:
       self._pending.clear()
       self._untick_live()
+      self._prefix = ""                       # an earlier write result is old news
       self._set_status(f"Stopped: {msg}", "err")
 
   def on_connected(self):
@@ -517,6 +530,7 @@ class DeviceTab(QWidget):
     self._pending.clear()
     self._refresh_on_show = False
     self.stop_live()
+    self._prefix = ""
     self._set_status("Disconnected")
 
 

@@ -241,13 +241,14 @@ def packed_ascii_ok(text: str) -> bool:
 
 
 def _packed(text: str, max_chars: int, name: str) -> str:
-  text = text.rstrip()
-  if len(text) > max_chars:
-    raise ValueError(f"{name}: at most {max_chars} characters")
+  """The text as stored: upper case (counted after upper-casing: "ß" -> "SS")."""
   if not packed_ascii_ok(text):
     bad = "".join(sorted({ch for ch in text if not packed_ascii_ok(ch)}))
     raise ValueError(f"{name}: Packed ASCII cannot hold {bad!r} (A-Z, 0-9, space, punctuation)")
-  return text
+  stored = text.upper().rstrip()
+  if len(stored) > max_chars:
+    raise ValueError(f"{name}: at most {max_chars} characters")
+  return stored
 
 
 def _u24(n: int, name: str) -> bytes:

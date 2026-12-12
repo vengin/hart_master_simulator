@@ -531,3 +531,43 @@ def test_traffic_line_colours(app):
   assert traffic_line("TX", good, t)[1] == TRAFFIC_COLORS["TX"]
   assert traffic_line("RX", good[:-1] + b"\x00", t)[1] == TRAFFIC_COLORS["ERR"]
   assert traffic_line("RX", b"", t) == ("10:22:05.123  RX  (no response)", TRAFFIC_COLORS["ERR"])
+
+
+# --- release fixes (review minors #5, #8, #10) -----------------------------------------
+
+def test_disconnect_and_stop_drop_the_old_write_result(app, window):
+  tab = _on_device_tab(window)
+  _refreshed(app, window, FakeSlave())
+  _edited(app, tab, {"final_assembly": 9})
+  assert tab.status_text().startswith("Cmd19: OK · ")
+  send = tab._send
+  tab._send = lambda cmd, data, label, uid: True    # the next requests stay unanswered
+  tab._chk_live.setChecked(True)
+  assert tab.busy()
+  tab.on_worker_error("Port not open")
+  assert tab.status_text() == "Stopped: Port not open"
+  tab._send = send
+  _edited(app, tab, {"final_assembly": 10})
+  assert tab.status_text().startswith("Cmd19: OK · ")
+  window._do_disconnect()
+  assert tab.status_text() == "Disconnected"
+
+
+def test_refresh_and_edit_locked_while_writing(app, window):
+  tab = _refreshed(app, window, FakeSlave())
+  _edited(app, tab, {"final_assembly": 9})
+  assert tab._btn_refresh.isEnabled() and tab._btn_edit.isEnabled()
+  tab._send = lambda cmd, data, label, uid: True    # writes stay unanswered
+  tab.apply_edits({"final_assembly": 10})
+  assert tab.status_text() == "Writing..."
+  assert not tab._btn_refresh.isEnabled() and not tab._btn_edit.isEnabled()
+  tab.on_worker_error("Port not open")
+  assert tab._btn_refresh.isEnabled() and tab._btn_edit.isEnabled()
+
+
+def test_master_type_change_updates_the_tab(app, window):
+  tab = _refreshed(app, window, FakeSlave())
+  assert tab.field_text("host_type") == "Primary"
+  window._cb_master.setCurrentIndex(1)
+  assert tab.field_text("host_type") == "Secondary"
+  assert "secondary master" in tab.field_tip("long_address")

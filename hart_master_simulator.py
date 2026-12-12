@@ -1418,6 +1418,7 @@ class HartMasterSim(QMainWindow):
     self._device_tab = DeviceTab(self._send_device, self._worker.drop_queued,
                                  self._master_type, lambda: self._connected)
     self._tabs.addTab(self._device_tab, "Device")
+    self._cb_master.currentIndexChanged.connect(self._device_tab.on_master_type_changed)
     self._tabs.setUsesScrollButtons(True)
     right_layout.addWidget(self._tabs)
     splitter.addWidget(right)

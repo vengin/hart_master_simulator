@@ -236,3 +236,10 @@ def test_failed_cmd0_clears_the_long_address():
   apply_reply(s, 0, C0, "")
   assert apply_reply(s, 0, b"", "No response") is False
   assert s.unique_id is None
+
+
+def test_packed_length_counted_after_upper_casing():
+  # "ß" becomes "SS" in upper case: 5 of them are 10 characters, too long for a Tag
+  with pytest.raises(ValueError, match="at most 8"):
+    dm.build_write(18, "ß" * 5, "", (2026, 1, 1))
+  assert dm.build_write(18, "ß" * 4, "", (2026, 1, 1))[:6] == encode_packed_ascii("SSSSSSSS", 6)
