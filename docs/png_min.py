@@ -1,4 +1,4 @@
-"""Lossless PNG re-encoder for the GUI screenshots in this folder.
+"""Lossless PNG re-encoder for the GUI screenshots (docs/screenshots/).
 
 Tries every PNG row filter (none, sub, up, average, Paeth, adaptive) with two
 zlib strategies and keeps the smallest result. Saves 24-bit RGB without alpha
@@ -7,7 +7,7 @@ while Qt/Pillow default to filtering, so their files are larger.
 
 Every file is checked to be pixel-identical before it is replaced.
 
-Usage:  python docs/png_min.py docs/*.png
+Usage:  python docs/png_min.py docs/screenshots/*.png
 Needs:  numpy, Pillow
 """
 import os

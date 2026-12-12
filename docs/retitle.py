@@ -1,4 +1,4 @@
-"""Update the window-title version in the GUI screenshots in this folder.
+"""Update the window-title version in the GUI screenshots in docs/screenshots/.
 
 NEW title: read from setWindowTitle("...") in hart_master_simulator.py.
 Only if it cannot be found there, the version given with --version is used
@@ -38,6 +38,7 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SRC = "hart_master_simulator.py"
+SHOTS = os.path.join(HERE, "screenshots")
 TITLE_RE = re.compile(r'setWindowTitle\("([^"]+)"\)')
 
 # Title text area in the screenshots: below the top border, right of the
@@ -181,7 +182,7 @@ def main():
   print(f"New title: {new_title!r}")
   candidates = [title_for(args.old)] if args.old else history_titles()
 
-  paths = sorted(glob.glob(os.path.join(HERE, "*.png")))
+  paths = sorted(glob.glob(os.path.join(SHOTS, "*.png")))
   shots = {p: np.asarray(Image.open(p).convert("RGB")).copy() for p in paths}
   ref = next(iter(shots.values()))[Y0:Y1, X0:REF_X1]
 

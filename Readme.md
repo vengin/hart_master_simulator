@@ -29,10 +29,12 @@ Diagnostic and simulation tool for testing HART slave devices and monitoring pro
   - `device_tab.py`: the Device tab (PyQt5 widget and Edit dialog).
 - `tests/`: offline tests (no serial port): `fake_slave.py` models the HART 7 device, `test_simulator.py` runs every scenario against it and against fault-injected variants, `test_gui_smoke.py` runs scenarios through the GUI off-screen, `test_device_model.py` / `test_device_tab.py` test the Device tab. Run with `python -m pytest -q tests`.
 - `style.qss`: StyleSheet providing unified dark theme across interface components.
-- `docs/`: GUI screenshots used below, plus maintenance scripts:
+- `docs/screenshots/`: GUI screenshots used below.
+- `docs/`: maintenance scripts:
   - `make_hart_test_report.py`: generates the BUOS HART functional test report (BUOS-FTR-001, .docx) from a simulator log; the log file is embedded in Appendix A. Needs `python-docx` and the template `docs/BUOS-HWAS-001_HWArchitecture_RevA_2026-11-12.docx` (not in the repository; `--template` to use another). `python docs/make_hart_test_report.py --log "logs/<log>.txt" --fw X.YY [--out <file.docx>]`; document number, revision, date and author are set in the `DOC` dict at the top of the script.
   - `retitle.py`: updates the window-title version in all screenshots (see *Releasing a new version*). Needs `numpy` and `Pillow`.
-  - `png_min.py`: lossless PNG re-encoder (smallest RGB PNG, pixel-identical); `python docs/png_min.py docs/*.png`. Needs `numpy` and `Pillow`.
+  - `device_screenshot.py`: retakes the Device tab screenshot with a made-up demo device (no real device data), in the window frame of the Frame Log screenshot. Needs `numpy` and `Pillow`.
+  - `png_min.py`: lossless PNG re-encoder (smallest RGB PNG, pixel-identical); `python docs/png_min.py docs/screenshots/*.png`. Needs `numpy` and `Pillow`.
 - `logs/`: frame logs saved from the GUI (Save Log).
 
 ## Requirements
@@ -57,7 +59,8 @@ python hart_master_simulator.py
 
 ## Releasing a new version
 
-1. Change the version in `setWindowTitle("HART Master Simulator  vX.Y.Z")` in `hart_master_simulator.py`.
+1. Change the version in `setWindowTitle("HART Master Simulator  vX.Y.Z")` in `hart_master_simulator.py`
+   and in `TOOL` in `docs/make_hart_test_report.py`.
 2. Run `python -m pytest -q tests`.
 3. Run `python docs/retitle.py` (add `--dry-run` to only check). It reads the new version from
    `hart_master_simulator.py` (fallback: `--version X.Y.Z`), lets Windows draw the new title in a
@@ -66,24 +69,29 @@ python hart_master_simulator.py
    pixel-identical to that old title rendered the same way, and nothing but the title changes.
    Needs Windows at 100 % scaling with the light title bar; don't use mouse/keyboard while it runs.
    Screenshots whose content changed still have to be retaken.
+   If the Device tab changed, first run `python docs/device_screenshot.py` (it copies the old title,
+   which retitle.py then updates).
 4. Commit and tag (`git tag vX.Y.Z`).
 
 ## Screenshots
 
 <b>Hart Master Simulator - Frame Log:</b>
-![Hart Master Simulator - Frame Log](./docs/0_Hart_Master_Simulator__Frame_Log.png)
+![Hart Master Simulator - Frame Log](./docs/screenshots/0_Hart_Master_Simulator__Frame_Log.png)
 
 <b>Hart Master Simulator - Decoded Response:</b>
-![Hart Master Simulator - Decoded Response](./docs/1_Hart_Master_Simulator__Decoded_Response.png)
+![Hart Master Simulator - Decoded Response](./docs/screenshots/1_Hart_Master_Simulator__Decoded_Response.png)
 
 <b>Hart Master Simulator - Custom Frame:</b>
-![Hart Master Simulator - Custom Frame](./docs/2_Hart_Master_Simulator__Custom_Frame.png)
+![Hart Master Simulator - Custom Frame](./docs/screenshots/2_Hart_Master_Simulator__Custom_Frame.png)
 
 <b>Hart Master Simulator - Timing Stats:</b>
-![Hart Master Simulator - Timing Stats](./docs/3_Hart_Master_Simulator__Timing_Stats.png)
+![Hart Master Simulator - Timing Stats](./docs/screenshots/3_Hart_Master_Simulator__Timing_Stats.png)
 
 <b>Hart Master Simulator - Scenarios:</b>
-![Hart Master Simulator - Scenarios](./docs/4_Hart_Master_Simulator__Scenarios.png)
+![Hart Master Simulator - Scenarios](./docs/screenshots/4_Hart_Master_Simulator__Scenarios.png)
 
 <b>Hart Master Simulator - Scenarios in Frame Log:</b>
-![Hart Master Simulator - Scenarios in Frame Log](./docs/5_Hart_Master_Simulator__Frame_Log_Scenarios.png)
+![Hart Master Simulator - Scenarios in Frame Log](./docs/screenshots/5_Hart_Master_Simulator__Frame_Log_Scenarios.png)
+
+<b>Hart Master Simulator - Device (demo device, Live):</b>
+![Hart Master Simulator - Device](./docs/screenshots/6_Hart_Master_Simulator__Device.png)
