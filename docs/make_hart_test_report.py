@@ -28,7 +28,7 @@ from hart_master_simulator import (UNIT_CODES, response_code_text,   # noqa: E40
                                    DEVICE_STATUS_BITS, KNOWN_MANUFACTURERS_16)
 from lib import scenarios as SCN                                  # noqa: E402
 
-TOOL = "HART Master Simulator v1.2.0"
+TOOL = "HART Master Simulator v1.3.0"
 
 # --------------------------------------------------------------- doc settings
 DOC = {

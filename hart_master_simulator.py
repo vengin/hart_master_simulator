@@ -1310,7 +1310,7 @@ class HartMasterSim(QMainWindow):
 
   def __init__(self):
     super().__init__()
-    self.setWindowTitle("HART Master Simulator  v1.2.0")
+    self.setWindowTitle("HART Master Simulator  v1.3.0")
     # Fits a 1366x768 laptop; the left panel scrolls when the window is short
     self.setMinimumSize(1000, 600)
     width, height = 1482, 860
