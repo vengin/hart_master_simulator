@@ -223,7 +223,7 @@ QProgressBar#loop_bar {
   height: 16px;
 }
 QProgressBar#loop_bar::chunk {
-  background: #2563eb;
+  background: #1e40af;            /* dark enough for the light % text on it */
 }
 /* Date popup of the Device tab's Edit dialog: the weekday header row is drawn in
    alternate-background-color, which is light by default (white text on white) */

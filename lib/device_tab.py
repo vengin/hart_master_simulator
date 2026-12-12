@@ -11,16 +11,18 @@ changed groups (Cmd18/17/19/22), then re-reads.
 import math
 from datetime import datetime
 
-from PyQt5.QtCore import Qt, QDate, QTimer
+from PyQt5.QtCore import Qt, QDate, QTimer, QSize
+from PyQt5.QtGui import QPainter, QColor
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
                              QLabel, QPushButton, QProgressBar, QScrollArea, QFrame,
                              QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox,
-                             QDateEdit, QCheckBox)
+                             QDateEdit, QCheckBox, QSizePolicy)
 
 from lib.device_model import (DeviceState, READS, FIELDS, apply_reply, display, plan_writes,
                               result_text)
 
-BIG_STYLE = "font-size: 24px;"
+BIG_STYLE = "font-size: 24px; font-weight: bold;"     # Loop, PV-QV values
+UNIT_STYLE = "font-size: 13px; font-weight: bold;"    # their units
 LIVE_READS = ((2, "DEV LIVE Cmd2"), (3, "DEV LIVE Cmd3"))
 # Status line colours (style.qss QLabel#dev_status[level=...]), least important first
 LEVELS = ("info", "ok", "busy", "warn", "err")
@@ -143,7 +145,7 @@ class DeviceTab(QWidget):
       line.addStretch()
       line.addWidget(self._value_label(f"{big}_value", BIG_STYLE))
       line.addSpacing(6)
-      line.addWidget(self._value_label(f"{big}_unit"))
+      line.addWidget(self._value_label(f"{big}_unit", UNIT_STYLE))
       line.addStretch()
       grid.addLayout(line, r, 0, 1, 4)
       r += 1
@@ -169,19 +171,30 @@ class DeviceTab(QWidget):
     line.addStretch()
     line.addWidget(self._value_label("loop_ma", BIG_STYLE))
     line.addSpacing(6)
-    line.addWidget(QLabel("mA"))
+    line.addWidget(self._unit_label("mA"))
     line.addSpacing(24)
     line.addWidget(self._value_label("loop_pct", BIG_STYLE))
     line.addSpacing(6)
-    line.addWidget(QLabel("%"))
+    line.addWidget(self._unit_label("%"))
     line.addStretch()
     lay.addLayout(line)
+    meter = QVBoxLayout()                     # bar with its 0-100 % scale right below
+    meter.setSpacing(1)
     self._bar = QProgressBar()
     self._bar.setObjectName("loop_bar")       # styled in style.qss
     self._bar.setRange(0, 100)
     self._bar.setFormat("%p % of range")
-    lay.addWidget(self._bar)
+    meter.addWidget(self._bar)
+    self._scale = LoopScale()
+    meter.addWidget(self._scale)
+    lay.addLayout(meter)
     return grp
+
+  @staticmethod
+  def _unit_label(text):
+    lbl = QLabel(text)
+    lbl.setStyleSheet(UNIT_STYLE)
+    return lbl
 
   # -- display ------------------------------------------------------------
 
@@ -456,6 +469,43 @@ class DeviceTab(QWidget):
     self._refresh_on_show = False
     self.stop_live()
     self._set_status("Disconnected")
+
+
+class LoopScale(QWidget):
+  """0-100 % scale drawn under the loop bar (as in the Microflex Loop panel):
+  a tick every 10 %, longer ticks and labels at 0, 50 and 100 %."""
+  TICK_COLOR = QColor("#94a3b8")
+  TEXT_COLOR = QColor("#cbd5e1")
+
+  def __init__(self, parent=None):
+    super().__init__(parent)
+    self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+  @staticmethod
+  def tick_x(width: int, pct: int) -> int:
+    """x of `pct` % in a bar `width` px wide: its 1 px border left and right."""
+    return round(1 + (width - 3) * pct / 100)
+
+  def sizeHint(self):
+    return QSize(100, 9 + self.fontMetrics().height())
+
+  def minimumSizeHint(self):
+    return self.sizeHint()
+
+  def paintEvent(self, event):
+    p = QPainter(self)
+    fm = p.fontMetrics()
+    for pct in range(0, 101, 10):
+      x = self.tick_x(self.width(), pct)
+      p.setPen(self.TICK_COLOR)
+      p.drawLine(x, 0, x, 6 if pct % 50 == 0 else 3)
+      if pct % 50 == 0:
+        text = f"{pct}%"
+        w = fm.horizontalAdvance(text)
+        left = {0: x, 50: x - w // 2, 100: x - w + 1}[pct]
+        p.setPen(self.TEXT_COLOR)
+        p.drawText(left, 8 + fm.ascent(), text)
+    p.end()
 
 
 PACKED_TIP = "Packed ASCII: A-Z, 0-9, space, punctuation (stored upper case)"

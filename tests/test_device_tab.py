@@ -429,3 +429,27 @@ def test_live_frames_banded(app, window):
   assert sim.HartMasterSim._auto_band("DEV LIVE Cmd3 #3") == sim.LOG_AUTO_BAND_BG
   assert sim.HartMasterSim._auto_band("DEV LIVE Cmd3 #4") is None
   assert sim.HartMasterSim._auto_band("DEV Cmd3 - Read Dynamic Variables #3") is None
+
+
+# --- big values and loop scale ------------------------------------------------------
+
+from lib.device_tab import LoopScale  # noqa: E402
+
+
+def test_big_values_and_units_are_bold(app, window):
+  tab = window._device_tab
+  for key in ("loop_ma", "loop_pct", "pv_value", "pv_unit", "sv_value", "tv_value", "qv_value"):
+    lbl = tab._labels[key]
+    lbl.ensurePolished()
+    assert lbl.font().bold(), key
+
+
+def test_loop_scale_lines_up_with_the_bar(app, window):
+  tab = _on_device_tab(window)
+  app.processEvents()
+  bar, scale = tab._bar, tab._scale
+  assert (scale.x(), scale.width()) == (bar.x(), bar.width())
+  assert 0 < scale.y() - (bar.y() + bar.height()) < 4
+  xs = [LoopScale.tick_x(bar.width(), p) for p in range(0, 101, 10)]
+  assert xs[0] == 1 and xs[-1] == bar.width() - 2       # inside the bar's 1 px border
+  assert xs == sorted(set(xs))
