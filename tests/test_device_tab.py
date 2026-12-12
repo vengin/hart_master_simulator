@@ -262,3 +262,170 @@ def test_id_dialog_text_fields_fit_their_longest_text(app, window):
   for key in ("tag", "descriptor", "message", "long_tag"):
     le = d.fields[key]
     assert le.minimumWidth() >= le.fontMetrics().horizontalAdvance("W" * le.maxLength()), key
+
+
+# --- status field colour ----------------------------------------------------------
+
+def test_status_level_follows_the_result(app, window):
+  tab = window._device_tab
+  assert tab.status_level() == "info"
+  slave = FakeSlave()
+  _connect(window, slave)
+  tab.refresh()
+  assert tab.status_level() == "busy"
+  _wait_idle(app, tab)
+  assert tab.status_level() == "ok"
+  orig = slave._command
+  slave._command = lambda cmd, data, master: (64, b"") if cmd == 14 else orig(cmd, data, master)
+  tab.refresh()
+  _wait_idle(app, tab)
+  assert tab.status_level() == "warn"
+  window._spin_addr.setValue(9)               # no device at address 9
+  tab.refresh()
+  _wait_idle(app, tab)
+  assert tab.status_level() == "err"
+
+
+def test_failed_write_keeps_the_status_amber(app, window):
+  tab = _refreshed(app, window, FakeSlave(write_protect=True))
+  _edited(app, tab, {"final_assembly": 9})
+  assert "11/11 OK" in tab.status_text()
+  assert tab.status_level() == "warn"
+
+
+# --- Live, tab visibility and lifecycle (Task 6) -----------------------------------
+
+def _pump(app, seconds):
+  end = time.time() + seconds
+  while time.time() < end:
+    app.processEvents()
+
+
+def _pump_until(app, cond, timeout=10.0):
+  end = time.time() + timeout
+  while not cond():
+    app.processEvents()
+    if time.time() > end:
+      raise AssertionError("timed out")
+
+
+def _count3(slave):
+  return [c for c, _ in slave.log].count(3)
+
+
+def _on_device_tab(window):
+  window.show()
+  window._tabs.setCurrentWidget(window._device_tab)
+  return window._device_tab
+
+
+def _live(app, window, slave):
+  """Device tab shown, device read, Live ticked and cycling."""
+  tab = _on_device_tab(window)
+  _refreshed(app, window, slave)
+  tab._chk_live.setChecked(True)
+  n = _count3(slave)
+  _pump_until(app, lambda: _count3(slave) >= n + 3)
+  return tab
+
+
+def test_live_cycles_and_stops_when_unticked(app, window):
+  slave = FakeSlave()
+  tab = _live(app, window, slave)
+  assert set(c for c, _ in slave.log[11:]) == {2, 3}
+  assert tab.status_text().startswith("Live — ")
+  assert tab.status_level() == "ok"
+  tab._chk_live.setChecked(False)
+  _pump(app, 0.2)
+  n = _count3(slave)
+  _pump(app, 0.2)
+  assert _count3(slave) == n
+  assert not window._worker.has_queued("DEV LIVE") and not tab.busy()
+  assert "Live off" in tab.status_text()
+
+
+def test_live_pauses_on_another_tab(app, window):
+  slave = FakeSlave()
+  tab = _live(app, window, slave)
+  window._tabs.setCurrentIndex(0)
+  _pump(app, 0.2)
+  n = _count3(slave)
+  _pump(app, 0.2)
+  assert _count3(slave) == n
+  assert tab._chk_live.isChecked()
+  window._tabs.setCurrentWidget(tab)
+  _pump_until(app, lambda: _count3(slave) >= n + 2)
+
+
+def test_live_off_on_disconnect_and_scenario_start(app, window):
+  slave = FakeSlave()
+  tab = _live(app, window, slave)
+  window._do_disconnect()
+  assert not tab._chk_live.isChecked()
+  assert tab.status_text() == "Disconnected"
+  _connect(window, slave)
+  tab._chk_live.setChecked(True)
+  n = _count3(slave)
+  _pump_until(app, lambda: _count3(slave) >= n + 2)
+  window._set_run_buttons(True)
+  assert not tab._chk_live.isChecked() and not tab.busy()
+  window._set_run_buttons(False)
+
+
+def test_live_without_long_address_reads_the_device_first(app, window):
+  tab = _on_device_tab(window)
+  slave = FakeSlave()
+  _connect(window, slave)
+  tab._chk_live.setChecked(True)
+  _pump_until(app, lambda: _count3(slave) >= 3)
+  assert [c for c, _ in slave.log][:11] == [0, 7, 12, 13, 14, 15, 16, 20, 50, 2, 3]
+
+
+def test_live_stops_when_cmd0_fails(app, window):
+  tab = _on_device_tab(window)
+  _connect(window, FakeSlave(poll_addr=9))
+  tab._chk_live.setChecked(True)
+  _wait_idle(app, tab)
+  _pump(app, 0.1)
+  assert not tab._chk_live.isChecked() and not tab.busy()
+  assert tab.status_text() == "Cmd0: No response"
+
+
+def test_live_when_not_connected_unticks(app, window):
+  tab = _on_device_tab(window)
+  tab._chk_live.setChecked(True)
+  assert not tab._chk_live.isChecked()
+  assert tab.status_text() == "Not connected"
+
+
+def test_first_show_after_connect_refreshes(app, window):
+  window.show()
+  window._tabs.setCurrentIndex(0)
+  slave = FakeSlave()
+  _connect(window, slave)
+  tab = window._device_tab
+  tab.on_connected()
+  _pump(app, 0.1)
+  assert slave.log == []
+  window._tabs.setCurrentWidget(tab)
+  _wait_idle(app, tab)
+  assert slave.log[0][0] == 0 and "11/11 OK" in tab.status_text()
+  window._tabs.setCurrentIndex(0)
+  window._tabs.setCurrentWidget(tab)
+  _wait_idle(app, tab)
+  assert [c for c, _ in slave.log].count(0) == 1
+
+
+def test_connect_while_tab_shown_refreshes(app, window):
+  tab = _on_device_tab(window)
+  slave = FakeSlave()
+  _connect(window, slave)
+  tab.on_connected()
+  _wait_idle(app, tab)
+  assert "11/11 OK" in tab.status_text()
+
+
+def test_live_frames_banded(app, window):
+  assert sim.HartMasterSim._auto_band("DEV LIVE Cmd3 #3") == sim.LOG_AUTO_BAND_BG
+  assert sim.HartMasterSim._auto_band("DEV LIVE Cmd3 #4") is None
+  assert sim.HartMasterSim._auto_band("DEV Cmd3 - Read Dynamic Variables #3") is None

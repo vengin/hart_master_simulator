@@ -176,6 +176,31 @@ QLabel#bright {             /* field names of the Device tab */
   color: #9EDEF7;
   font-size: 12px;
 }
+/* Device tab status line: a box, coloured by DeviceTab._set_status(text, level) */
+QLabel#dev_status {
+  background: #0f172a;
+  border: 1px solid #475569;
+  border-radius: 3px;
+  padding: 4px 8px;
+  color: #cbd5e1;
+  font-weight: bold;
+}
+QLabel#dev_status[level="busy"] {
+  color: #60a5fa;
+  border-color: #2563eb;
+}
+QLabel#dev_status[level="ok"] {
+  color: #34d399;
+  border-color: #059669;
+}
+QLabel#dev_status[level="warn"] {
+  color: #fbbf24;
+  border-color: #d97706;
+}
+QLabel#dev_status[level="err"] {
+  color: #f87171;
+  border-color: #dc2626;
+}
 QLabel#ok {
   color: #34d399;
 }

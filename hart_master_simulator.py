@@ -2114,9 +2114,10 @@ class HartMasterSim(QMainWindow):
 
   @staticmethod
   def _auto_band(label: str):
-    """Odd-numbered auto-poll transactions ("AUTO CMD 1 #17") get a shaded
-    background so consecutive identical frames are easy to tell apart."""
-    if not label.startswith("AUTO "):
+    """Odd-numbered auto-poll transactions ("AUTO CMD 1 #17") and Device tab
+    Live pairs ("DEV LIVE Cmd3 #17") get a shaded background so consecutive
+    identical frames are easy to tell apart."""
+    if not label.startswith(("AUTO ", "DEV LIVE ")):
       return None
     try:
       n = int(label.rsplit("#", 1)[1])
@@ -2729,7 +2730,8 @@ class HartMasterSim(QMainWindow):
     for wd in self._run_locked_widgets:
       wd.setEnabled(not running)
     if running:
-      # The run needs the bus to itself: no Device tab requests between its steps
+      # The run needs the bus to itself: no Device tab requests (Refresh, write,
+      # Live) between its steps
       self._device_tab.abort("scenario run")
 
   # --- running ---
