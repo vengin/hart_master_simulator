@@ -253,3 +253,12 @@ def test_failed_cmd0_forgets_the_long_address(app, window):
   assert tab.state.unique_id is None
   tab.apply_edits({"final_assembly": 1})
   assert tab.status_text() == "No long address yet - press Refresh"
+
+
+# --- visibility -------------------------------------------------------------------
+
+def test_id_dialog_text_fields_fit_their_longest_text(app, window):
+  d = IdDialog(window._device_tab.state, window._device_tab)
+  for key in ("tag", "descriptor", "message", "long_tag"):
+    le = d.fields[key]
+    assert le.minimumWidth() >= le.fontMetrics().horizontalAdvance("W" * le.maxLength()), key

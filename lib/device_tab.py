@@ -160,6 +160,7 @@ class DeviceTab(QWidget):
     line.addStretch()
     lay.addLayout(line)
     self._bar = QProgressBar()
+    self._bar.setObjectName("loop_bar")       # styled in style.qss
     self._bar.setRange(0, 100)
     self._bar.setFormat("%p % of range")
     lay.addWidget(self._bar)
@@ -370,6 +371,10 @@ class IdDialog(QDialog):
     buttons.accepted.connect(self.accept)
     buttons.rejected.connect(self.reject)
     form.addRow(buttons)
+    self.ensurePolished()               # the style sheet's font sets the widths below
+    for key in ("tag", "descriptor", "message", "long_tag"):
+      le = self.fields[key]             # wide enough for the longest text
+      le.setMinimumWidth(le.fontMetrics().horizontalAdvance("W" * le.maxLength()) + 24)
     self._known = set(v)
     if not device_date.isValid():       # e.g. 00 00 00: the calendar cannot show it,
       self._known.discard("date")       # so an untouched date keeps the device's bytes

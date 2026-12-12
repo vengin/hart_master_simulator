@@ -99,14 +99,14 @@ QComboBox QAbstractItemView {
   border: 1px solid #475569;
   selection-background-color: #2563eb;
 }
-QSpinBox, QDoubleSpinBox, QLineEdit {
+QSpinBox, QDoubleSpinBox, QDateEdit, QLineEdit {
   background: #1e293b;
   border: 1px solid #475569;
   border-radius: 3px;
   padding: 4px 8px;
   color: #f1f5f9;
 }
-QSpinBox:focus, QLineEdit:focus {
+QSpinBox:focus, QDateEdit:focus, QLineEdit:focus {
   border-color: #3b82f6;
 }
 QTextEdit {
@@ -172,8 +172,8 @@ QLabel#val {
   color: #f1f5f9;
   font-size: 12px;
 }
-QLabel#bright {
-  color: #3b82f6;
+QLabel#bright {             /* field names of the Device tab */
+  color: #9EDEF7;
   font-size: 12px;
 }
 QLabel#ok {
@@ -187,6 +187,25 @@ QLabel#err {
 }
 QCheckBox {
   color: #f1f5f9;
+}
+/* Device tab: loop current bar (the native bar is light grey, so 0 % looked full) */
+QProgressBar#loop_bar {
+  border: 1px solid #475569;
+  border-radius: 3px;
+  background: #1e293b;
+  color: #f1f5f9;
+  text-align: center;
+  height: 16px;
+}
+QProgressBar#loop_bar::chunk {
+  background: #2563eb;
+}
+/* Date popup of the Device tab's Edit dialog: the weekday header row is drawn in
+   alternate-background-color, which is light by default (white text on white) */
+QCalendarWidget QAbstractItemView {
+  alternate-background-color: #1e293b;
+  selection-background-color: #2563eb;
+  selection-color: #ffffff;
 }
 QStatusBar {
   background: #000000;
