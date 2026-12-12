@@ -22,7 +22,8 @@ from lib.device_model import (DeviceState, READS, FIELDS, apply_reply, display, 
                               result_text)
 
 BIG_STYLE = "font-size: 24px; font-weight: bold;"     # Loop, PV-QV values
-UNIT_STYLE = "font-size: 13px; font-weight: bold;"    # their units
+# Their units: Consolas, as Courier New draws a tiny, squashed "%"
+UNIT_STYLE = "font-family: 'Consolas', monospace; font-size: 18px; font-weight: bold;"
 LIVE_READS = ((2, "DEV LIVE Cmd2"), (3, "DEV LIVE Cmd3"))
 # Status line colours (style.qss QLabel#dev_status[level=...]), least important first
 LEVELS = ("info", "ok", "busy", "warn", "err")

@@ -453,3 +453,12 @@ def test_loop_scale_lines_up_with_the_bar(app, window):
   xs = [LoopScale.tick_x(bar.width(), p) for p in range(0, 101, 10)]
   assert xs[0] == 1 and xs[-1] == bar.width() - 2       # inside the bar's 1 px border
   assert xs == sorted(set(xs))
+
+
+def test_units_avoid_the_courier_percent_sign(app, window):
+  # Courier New draws a tiny, squashed "%" at this size
+  tab = window._device_tab
+  for key in ("pv_unit", "sv_unit"):
+    lbl = tab._labels[key]
+    lbl.ensurePolished()
+    assert lbl.font().family() == "Consolas" and lbl.font().pixelSize() == 18, key
