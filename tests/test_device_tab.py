@@ -438,7 +438,7 @@ from lib.device_tab import LoopScale  # noqa: E402
 
 def test_big_values_and_units_are_bold(app, window):
   tab = window._device_tab
-  for key in ("loop_ma", "loop_pct", "pv_value", "pv_unit", "sv_value", "tv_value", "qv_value"):
+  for key in ("loop_ma", "pv_value", "pv_unit", "sv_value", "tv_value", "qv_value"):
     lbl = tab._labels[key]
     lbl.ensurePolished()
     assert lbl.font().bold(), key
@@ -462,3 +462,16 @@ def test_units_avoid_the_courier_percent_sign(app, window):
     lbl = tab._labels[key]
     lbl.ensurePolished()
     assert lbl.font().family() == "Consolas" and lbl.font().pixelSize() == 18, key
+
+
+def test_loop_percent_shown_once_in_the_bar(app, window):
+  import struct
+  from lib.device_model import apply_reply
+  tab = window._device_tab
+  assert "loop_pct" not in tab._labels
+  assert tab._bar.text() == "— % of range"
+  tab = _refreshed(app, window, FakeSlave())
+  assert tab._bar.text() == "50 % of range" and tab._bar.value() == 50
+  apply_reply(tab.state, 2, struct.pack(">ff", 16.75, 79.6872), "")
+  tab._render()
+  assert tab._bar.text() == "79.6872 % of range" and tab._bar.value() == 79

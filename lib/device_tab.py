@@ -173,18 +173,13 @@ class DeviceTab(QWidget):
     line.addWidget(self._value_label("loop_ma", BIG_STYLE))
     line.addSpacing(6)
     line.addWidget(self._unit_label("mA"))
-    line.addSpacing(24)
-    line.addWidget(self._value_label("loop_pct", BIG_STYLE))
-    line.addSpacing(6)
-    line.addWidget(self._unit_label("%"))
     line.addStretch()
     lay.addLayout(line)
     meter = QVBoxLayout()                     # bar with its 0-100 % scale right below
     meter.setSpacing(1)
-    self._bar = QProgressBar()
+    self._bar = QProgressBar()                # also shows the exact % (Cmd2) as its text
     self._bar.setObjectName("loop_bar")       # styled in style.qss
     self._bar.setRange(0, 100)
-    self._bar.setFormat("%p % of range")
     meter.addWidget(self._bar)
     self._scale = LoopScale()
     meter.addWidget(self._scale)
@@ -211,6 +206,9 @@ class DeviceTab(QWidget):
     pct = self.state.values.get("loop_pct")
     ok = isinstance(pct, float) and not math.isnan(pct)
     self._bar.setValue(int(min(max(pct, 0.0), 100.0)) if ok else 0)
+    text, tip = display(self.state, "loop_pct", master)
+    self._bar.setFormat(f"{text} % of range")   # exact value, also outside 0-100 %
+    self._bar.setToolTip(tip)
 
   def _set_status(self, text, level="info"):
     """Status line text; `level` (one of LEVELS) sets its colour. Write results
