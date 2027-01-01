@@ -1,7 +1,12 @@
 """Build the HART communication functional test report (.docx) from a
 HART Master Simulator log, in the style of the BUOS document template.
 
-    python docs/make_hart_test_report.py --log "logs/<log>.txt"
+    python docs/make_hart_test_report.py --log "logs/<log>.txt" --fw X.YY [--out <file.docx>]
+
+Tick "Show preambles" before the run, or the report cannot show the response preambles.
+Document number, revision, date and author are set in DOC below. Needs python-docx and
+the template docs/BUOS-HWAS-001_HWArchitecture_RevA_2026-11-12.docx, which is not in the
+repository (--template to use another).
 
 Every frame is decoded again here, byte by byte, and every checksum is
 re-computed, independent of the verdicts written by the simulator.
@@ -33,7 +38,7 @@ from hart_master_simulator import (UNIT_CODES, response_code_text,   # noqa: E40
                                    KNOWN_MANUFACTURERS_16, request_start)
 from lib import scenarios as SCN                                  # noqa: E402
 
-TOOL = "HART Master Simulator v1.3.0"
+TOOL = "HART Master Simulator v1.4.0"
 
 # --------------------------------------------------------------- doc settings
 DOC = {

@@ -6,7 +6,8 @@ it behind the serial port functions that the simulator uses, so a scenario of on
 minute takes about a second.
 
 BUOS_SRC (environment variable) selects the firmware tree; default:
-../solar481/dev/buos_src next to this repository.
+../solar481/dev/buos_src next to this repository. The emulator is built with setuptools
+and the MSVC Build Tools.
 """
 import contextlib
 import io
