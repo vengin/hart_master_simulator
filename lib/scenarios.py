@@ -11,18 +11,33 @@
 #   delay_post float – sleep AFTER response received (seconds)
 #   note       str   – diagnostic hint shown in log before step
 #
-# Optional checks (see ScenarioRunner / evaluate_step in hart_master_simulator.py):
-#   expect_rc, expect_status_set, expect_status_clear, expect_payload,
-#   expect_payload_one_of, payload_slice, expect_u16, save_as, data_from,
-#   broadcast, retries, retry_delay, manual, restore (still runs after ABORT /
-#   operator Cancel, see RESTORE_FROM). A scenario with "manual_only"
-#   needs an operator and is skipped by RUN ALL.
+# Optional keys (described above STEP_EXPECT_KEYS in hart_master_simulator.py):
+#   checks:   expect_rc, reject_rc, expect_status_set, expect_status_clear,
+#             expect_payload, expect_payload_one_of, payload_slice, expect_u16,
+#             check, expect_no_response, expect_comm_error, expect_preambles
+#   saving:   save_as, save_status_as
+#   request:  data_from, data_u16, broadcast, delimiter, expansion, timeout,
+#             retries, retry_delay, _addr, _corrupt_cs
+#   operator: manual, restore (still runs after ABORT / operator Cancel, see
+#             RESTORE_FROM). A scenario with "manual_only" needs an operator and
+#             is skipped by RUN ALL.
+
+import functools
+import math
+import operator
+import struct
 
 from lib.hart_codec import encode_packed_ascii, encode_date, encode_latin1
 
 # Device Status bits (Field Device Status byte)
 ST_CONFIG_CHANGED = 0x40
 ST_COLD_START     = 0x20
+ST_MORE_STATUS    = 0x10
+ST_LOOP_FIXED     = 0x08
+
+# Communication status of a response to a request with a bad check byte:
+# communication error + longitudinal parity error
+COMM_BAD_CHECK_BYTE = 0x88
 
 # C0 response data: bytes 14-15 = Configuration Change Counter
 CCC_OFFSET = 14
@@ -42,6 +57,10 @@ WRONG_TAG    = encode_packed_ascii("NOSUCHTG", 6)
 # main-loop pass, up to 5 ms each).
 NV_SAVE_WAIT_S = 1.5
 
+# Wait for an answer that must not come: a slave starts to answer within 256 ms
+# (slave time-out), so there is no need for the full timeout of the GUI.
+SILENCE_S = 0.6
+
 
 def _s(label, cmd, data=b"", **kw):
   """Step with HART 7 defaults: long frame, primary master, GUI preamble count."""
@@ -49,6 +68,44 @@ def _s(label, cmd, data=b"", **kw):
           "master": "primary", "delay_pre": 0.3, "delay_post": 0.3}
   step.update(kw)
   return step
+
+
+# What a scenario overwrites must have been read before. If the answer to that read was
+# lost, _other() and _if_known() raise KeyError: the step fails and sends nothing, and
+# the device keeps its value.
+
+def _other(name, value):
+  """Request data that is certainly a change: `value`, or a variant of it if the
+  device already holds it (saved as `name`), e.g. after a run that was cut off
+  before its restore steps. Only a real change raises the counter (UAL038A)."""
+  def ref(saved):
+    return value if saved[name][:len(value)] != value else bytes([value[0] ^ 1]) + value[1:]
+  return ref
+
+
+def _if_known(name, value):
+  """Request data `value`, sent only if the device's own value was saved as `name`."""
+  def ref(saved):
+    saved[name]
+    return value
+  return ref
+
+
+def _short(ref, n):
+  """The first `n` bytes of the write `ref`, each of them altered: if a device stores them
+  although the request is too short, it no longer holds what was written before."""
+  return lambda saved: bytes(b ^ 1 for b in ref(saved)[:n])
+
+
+# Test values of scenarios 11, 12 and 18; the originals are saved as "orig<Cmd>"
+W_MSG      = _other("orig12", NV_MSG)
+W_C18      = _other("orig13", NV_C18)
+W_FAN      = _other("orig16", NV_FAN)
+W_LONG_TAG = _other("orig20", NV_LONG_TAG)
+
+
+# For the prompts of the scenarios that have something to restore
+BEFORE_CANCEL = "Do this before Cancel as well, so that the original values can be restored."
 
 
 def _discover(note="Short-frame Cmd0 at the configured polling address: learns the long address."):
@@ -76,55 +133,75 @@ def _after_reset(label, master="primary", **kw):
 
 
 # ---------------------------------------------------------------------------
-# Helpers for scenario 17 (Universal Command Conformance, test defs 3.1-3.17)
+# Scenario 17: Universal Command Conformance (HART Test System, UAL tests)
 # ---------------------------------------------------------------------------
-def _pack_ascii(text: str, nchars: int) -> bytes:
-  """HART Packed-ASCII of nchars characters (4 chars -> 3 bytes)."""
-  return encode_packed_ascii(text, nchars * 3 // 4)
-
-
-def _u(label, cmd, data=b"", long=False, master="primary",
-       pre=0.3, post=0.3, note="", **extra):
-  """Compact step builder for scenario 17 (short frame by default; the HART 7
-  scenarios use _s above, long frame by default)."""
-  step = {"label": label, "cmd": cmd, "data": data, "use_long": long,
-          "master": master, "delay_pre": pre, "delay_post": post,
-          "note": note}
-  step.update(extra)
-  return step
-
-
 # Test values - edit here if you want different write patterns.
-UAL_TAG        = "UALTAG01"                       # 8 chars  -> 6 bytes packed
-UAL_DESC       = "UAL CONFORMANCE"                # 16 chars -> 12 bytes packed
-UAL_DATE       = bytes([6, 11, 126])              # day, month, year-1900 (06 Nov 2026)
-UAL_MESSAGE    = "UAL CONFORMANCE TEST MESSAGE"   # 32 chars -> 24 bytes packed
-UAL_ASSEMBLY   = bytes([0x01, 0x23, 0x45])        # final assembly number (3 bytes)
-UAL_LONG_TAG   = "UAL-CONFORMANCE-LONG-TAG-0001".ljust(32).encode("latin-1")
-UAL_POLL_TEST  = 1                                # temporary polling address for UAL003
+UAL_C18      = (encode_packed_ascii("UALTAG01", 6) + encode_packed_ascii("UAL CONFORMANCE", 12)
+                + encode_date(6, 11, 2026))
+UAL_MSG      = encode_packed_ascii("UAL CONFORMANCE TEST MESSAGE", 24)
+UAL_FAN      = bytes([0x01, 0x23, 0x45])
+UAL_LONG_TAG = encode_latin1("UAL-CONFORMANCE-LONG-TAG-0001", 32)
+WRONG_LONG_TAG = encode_latin1("NO SUCH LONG TAG", 32)
+UAL_POLL_ADDRESSES = (0, 1, 15, 16, 62, 63)       # the limits of HART 5, 6 and 7
 
-_TAG_PACKED  = _pack_ascii(UAL_TAG, 8)
-_WR_TAG_DATA = _TAG_PACKED + _pack_ascii(UAL_DESC, 16) + UAL_DATE   # 6+12+3 = 21 bytes
-_WR_MSG_DATA = _pack_ascii(UAL_MESSAGE, 32)                         # 24 bytes
+UNITS_PERCENT, UNITS_MA = 57, 39                   # Common Table 2
+CMD9_RC = [0, 14]                                  # 14 = warning, all data returned
+MA_TOL = 0.02 * 16.0                               # 2 % of 4-20 mA
+TICKS_PER_S = 32000                                # Cmd9 time stamp: 1/32 ms
+TICKS_PER_DAY = 24 * 3600 * TICKS_PER_S
 
 
-def _wp_expect(show_info=False):
-  """expect_rc callable for UAL009 write attempts: decided from the write-protect
-  code saved from Cmd15 (data byte 15): 1 -> writes must return RC 7,
-  0 / 250 / 251 -> writes must succeed (RC 0). Common Table 7: 0 = No,
-  1 = Yes, 250 = Not Used, 251 = None (device has no write protection)."""
+def _payload(parsed):
+  return parsed.get("payload", b"")
+
+
+def _f32(data, offset):
+  return struct.unpack(">f", data[offset:offset + 4])[0]
+
+
+def _near(a, b, tol):
+  """Two live values agree; NaN (not available) only with NaN."""
+  return abs(a - b) <= tol or (math.isnan(a) and math.isnan(b))
+
+
+def _pv_tol(saved):
+  """The PV may move between two commands: 2 % of its range (Cmd15)."""
+  span = abs(_f32(saved["c15"], 3) - _f32(saved["c15"], 7))
+  return 0.02 * span if 0 < span < math.inf else 0.5
+
+
+def _protected(saved):
+  """Write protect is on: Cmd15 (saved as "c15") data byte 15 = 1. Common Table 7:
+  0 = No, 1 = Yes, 250 = Not Used, 251 = None (device has no write protection)."""
+  return saved["c15"][15] == 1
+
+
+def _wp_expect(rc=0, show_info=False):
+  """expect_rc of a write request: `rc`, but RC 7 from a write-protected device.
+  A request that is wrong as well (rc != 0) may be refused for either reason."""
   def fn(saved):
-    p = saved.get("wp")
-    if p is None or len(p) < 16:
-      return None, "Write-protect code unavailable (Cmd15 read failed) - RC not checked"
-    code = p[15]
-    if code == 1:
-      return [7], ""
-    if code in (0, 250, 251):
-      return [0], ("Write protect is OFF (code %d) - writes succeeded; RC 7 behaviour "
-                   "NOT tested. Enable write protect and rerun." % code) if show_info else ""
-    return None, "Unexpected write-protect code %d - RC not checked" % code
+    if _protected(saved):
+      return [7, rc] if rc else [7], ""
+    info = ("Write protect is OFF (code %d) - writes succeeded; RC 7 behaviour NOT tested. "
+            "Enable write protect and rerun." % saved["c15"][15])
+    return [rc], info if show_info else ""
   return fn
+
+
+def _wp_echo(ref):
+  """Expected response data of a write: the written data (a ref); nothing from a
+  write-protected device, because an error response carries no data."""
+  def fn(saved):
+    if _protected(saved):
+      return b""
+    return saved[ref] if isinstance(ref, str) else ref if isinstance(ref, bytes) else ref(saved)
+  return fn
+
+
+def _wp_stored(key, new):
+  """What the device holds after a write of `new` (a ref); the original, saved as
+  `key`, if it is write-protected."""
+  return lambda saved: saved[key] if _protected(saved) else _wp_echo(new)(saved)
 
 
 def _all(*fns):
@@ -141,8 +218,11 @@ def _all(*fns):
   return fn
 
 
-def _payload(parsed):
-  return parsed.get("payload", b"")
+def _chk_len(*lengths):
+  def fn(parsed, saved):
+    n = len(_payload(parsed))
+    return n in lengths, "" if n in lengths else f"{n} data bytes, expected {' or '.join(map(str, lengths))}"
+  return fn
 
 
 def _chk_cmd0_len(parsed, saved):
@@ -159,6 +239,32 @@ def _chk_cmd0_len(parsed, saved):
   return True, ""
 
 
+def _chk_revision(parsed, saved):
+  """Byte 4 of Cmd0 is the HART revision; it is reported as a remark as well."""
+  revision = (_payload(parsed)[4:5] or b"\x00")[0]
+  ok = revision in (6, 7)
+  return ok, f"HART revision {revision}" + ("" if ok else ", expected 6 or 7")
+
+
+def _chk_cmd0_fields(parsed, saved):
+  """UAL014: every field of a HART 7 identity response has a valid value."""
+  p = _payload(parsed)
+  if len(p) < 22:
+    return False, f"{len(p)} data bytes, expected 22"
+  bad = [text for text, is_bad in (
+    (f"expansion code {p[0]}, expected 254", p[0] != 254),
+    (f"HART revision {p[4]}, expected 7", p[4] != 7),
+    ("Expanded Device Type is 0", not any(p[1:3])),
+    (f"minimum request preambles {p[3]}", not 2 <= p[3] <= 20),
+    ("Device ID is 0 (program the serial number of the unit)", not any(p[9:12])),
+    (f"response preambles {p[12]} (allowed: 5-20)", not 5 <= p[12] <= 20),
+    ("Manufacturer ID is 0", not any(p[17:19])),
+    ("Private Label Distributor is 0", not any(p[19:21])),
+    ("Device Profile is 0", p[21] == 0),
+  ) if is_bad]
+  return not bad, "; ".join(bad)
+
+
 def _identity(p):
   return p[:14] + p[17:]                 # skip config counter (14-15) + ext. status (16)
 
@@ -166,16 +272,57 @@ def _identity(p):
 def _chk_same_id(key):
   """Identity data must equal the response saved under `key` (counter/ext status ignored)."""
   def fn(parsed, saved):
-    ref = saved.get(key)
-    if ref is None:
-      return True, "Reference identity not saved - comparison skipped"
-    p = _payload(parsed)
+    ref, p = saved[key], _payload(parsed)
     if _identity(p) != _identity(ref):
       diff = [i for i in range(max(len(p), len(ref)))
               if i not in (14, 15, 16) and p[i:i + 1] != ref[i:i + 1]]
       return False, "Identity differs from the reference response at data byte(s) %s" % diff
     return True, ""
   return fn
+
+
+def _chk_counter(key, changes):
+  """Config Change Counter (Cmd0) = the one saved under `key` + `changes`; a
+  write-protected device counts nothing."""
+  def fn(parsed, saved):
+    before, now = (int.from_bytes(p[CCC_OFFSET:CCC_OFFSET + 2], "big") for p in (saved[key], _payload(parsed)))
+    want = (before + (0 if _protected(saved) else changes)) & 0xFFFF
+    return now == want, "" if now == want else f"counter {now}, expected {want} (was {before})"
+  return fn
+
+
+def _chk_config_changed(parsed, saved):
+  """Configuration Changed is set after the writes; a write-protected device made none."""
+  if parsed["st2"] & ST_CONFIG_CHANGED or _protected(saved):
+    return True, ""
+  return False, "Configuration Changed is not set after the writes above"
+
+
+def _chk_cmd3(parsed, saved):
+  """UAL001: loop current of Cmd2, then 1-4 dynamic variables starting with the PV of Cmd1."""
+  p, c1, c2 = _payload(parsed), saved["c1"], saved["c2"]
+  if len(p) not in (9, 14, 19, 24):
+    return False, f"{len(p)} data bytes, expected 4 + 5 per dynamic variable"
+  if not _near(_f32(p, 0), _f32(c2, 0), MA_TOL):
+    return False, f"loop current {_f32(p, 0):.3f} mA, Cmd2 {_f32(c2, 0):.3f} mA"
+  if p[4] != c1[0]:
+    return False, f"PV units {p[4]}, Cmd1 {c1[0]}"
+  if not _near(_f32(p, 5), _f32(c1, 1), _pv_tol(saved)):
+    return False, f"PV {_f32(p, 5):g}, Cmd1 {_f32(c1, 1):g}"
+  return True, ""
+
+
+def _chk_units_of_cmd1(offset):
+  def fn(parsed, saved):
+    units, pv = _payload(parsed)[offset], saved["c1"][0]
+    return units == pv, "" if units == pv else f"units code {units} differs from the PV units code {pv} (Cmd1)"
+  return fn
+
+
+def _chk_wp_code(parsed, saved):
+  code = _payload(parsed)[15]
+  ok = code in (0, 1, 250, 251)
+  return ok, "" if ok else f"write-protect code {code} is not in Common Table 7 (0, 1, 250, 251)"
 
 
 def _chk_cmd9(codes):
@@ -196,6 +343,39 @@ def _chk_cmd9(codes):
   return fn
 
 
+def _chk_cmd9_status(parsed, saved):
+  """The status (last byte of each slot) says more than 0x00 for at least one variable."""
+  ok = any(_payload(parsed)[8:-4:8])
+  return ok, "" if ok else "the status of every device variable is 0x00"
+
+
+def _chk_cmd9_values(parsed, saved):
+  """UAL011B: codes 244 / 245 = percent of range / loop current of Cmd2, 246-249 =
+  the dynamic variables of Cmd3. The request must be 244-249 in this order."""
+  p, c2, c3 = _payload(parsed), saved["c2"], saved["c3"]
+  want = [("percent of range", UNITS_PERCENT, _f32(c2, 4), 2.0), ("loop current", UNITS_MA, _f32(c2, 0), MA_TOL)]
+  for i, name in enumerate(("PV", "SV", "TV", "QV")[:(len(c3) - 4) // 5]):
+    value = _f32(c3, 5 + 5 * i)
+    want.append((name, c3[4 + 5 * i], value, _pv_tol(saved) if i == 0 else 0.02 * abs(value) + 0.5))
+  for i, (name, units, value, tol) in enumerate(want):
+    slot = p[1 + 8 * i:9 + 8 * i]
+    if slot[2] != units or not _near(_f32(slot, 3), value, tol):
+      return False, (f"{name}: {_f32(slot, 3):g} units {slot[2]}, "
+                     f"{'Cmd2' if i < 2 else 'Cmd3'} {value:g} units {units}")
+  return True, ""
+
+
+def _chk_time_stamp(parsed, saved):
+  """UAL011C: the time stamp (last 4 data bytes, 1/32 ms since midnight) runs."""
+  now, before = (int.from_bytes(p[-4:], "big") for p in (_payload(parsed), saved["t1"]))
+  passed = (now - before) % TICKS_PER_DAY / TICKS_PER_S
+  if passed == 0:
+    return False, "the time stamp has not advanced since the previous response"
+  if passed > 60:
+    return False, f"the time stamp advanced by {passed:.0f} s between two responses"
+  return True, ""
+
+
 def _chk_cmd8(parsed, saved):
   """Cmd8: four classification codes; valid = 0, 64..127 (Common Table 21 area) or 250 (not used)."""
   p = _payload(parsed)
@@ -207,287 +387,199 @@ def _chk_cmd8(parsed, saved):
   return True, ""
 
 
-def _chk_range_units(parsed, saved):
-  """Cmd15 range units code must equal the PV units code from Cmd1."""
-  pv, p = saved.get("pv"), _payload(parsed)
-  if pv is None or not pv or len(p) < 3:
-    return True, "PV units not saved - range units comparison skipped"
-  if p[2] != pv[0]:
-    return False, "Cmd15 range units code %d differs from Cmd1 PV units code %d" % (p[2], pv[0])
+def _chk_cmd48(parsed, saved):
+  """UAL048A: 9-25 data bytes, Device Operating Mode (byte 7) is reserved."""
+  p = _payload(parsed)
+  if not 9 <= len(p) <= 25:
+    return False, f"{len(p)} data bytes, expected 9-25"
+  if p[7] != 0:
+    return False, f"Device Operating Mode {p[7]}, expected 0 (reserved)"
+  if parsed["st2"] & ST_MORE_STATUS and not any(p):
+    return True, "More Status Available is set but no Cmd48 bit: a condition has cleared since it was confirmed"
   return True, ""
 
 
-def _chk_cmd38_counter(parsed, saved):
-  """Cmd38 response = 2-byte configuration change counter, same as in Cmd0."""
-  c0, p = saved.get("c0"), _payload(parsed)
-  if len(p) < 2:
-    return False, "Cmd38 returned %d data bytes, expected the 2-byte configuration change counter" % len(p)
-  if c0 is None or len(c0) < 16:
-    return True, "Cmd0 counter not saved - comparison skipped"
-  if p[:2] != c0[14:16]:
-    return False, "Cmd38 counter 0x%s differs from Cmd0 counter 0x%s" % (p[:2].hex(), c0[14:16].hex())
-  return True, ""
-
-
-def _chk_cmd6_counter(parsed, saved):
-  """WARNING only (spec expectation not verified): Cmd6 should change the configuration counter."""
-  ref, p = saved.get("cnt6"), _payload(parsed)
-  if ref is None or len(ref) < 16 or len(p) < 16:
-    return True, "Counter before Cmd6 not saved - check skipped"
-  if p[14:16] == ref[14:16]:
-    return True, ("Warning: Cmd6 changed the polling address but the configuration change counter "
-                  "stayed at 0x%s - verify against the HART spec" % p[14:16].hex())
-  return True, ""
-
-
-def _attach(S, label, **kw):
-  """Add keys to the step whose label starts with `label`."""
-  for st in S:
-    if st["label"].startswith(label):
-      st.update(kw)
-      return
-  raise KeyError(label)
+def _write_test(step, uid, rd, wr, what, key, value):
+  """What the tester checks for every write command: echo, one byte missing (RC 5) and
+  one byte too many (accepted), neither changing anything. key: name of the saved original."""
+  new = _other(key, value)
+  stored = _wp_stored(key, new)
+  return [
+    step(f"[{uid}] Cmd{wr} - write {what}", wr, data_from=new, expect_rc=_wp_expect(),
+         expect_payload=_wp_echo(new)),
+    step(f"[{uid}] Cmd{wr} - one byte missing", wr, data_from=_short(new, -1),
+         expect_rc=_wp_expect(5), expect_payload=b"", note="RC 5, no data, nothing written."),
+    step(f"[{uid}] Cmd{rd} - read back", rd, expect_rc=0, expect_payload=stored,
+         note="The first write is stored, the short one is not."),
+    step(f"[{uid}] Cmd{wr} - one extra byte is accepted", wr, data_from=lambda saved: new(saved) + b"\x00",
+         expect_rc=_wp_expect(), expect_payload=_wp_echo(new),
+         note="Masters of a later revision may send more bytes; the device ignores them."),
+    step(f"[{uid}] Cmd{rd} - unchanged", rd, expect_rc=0, expect_payload=stored),
+  ]
 
 
 def _ual_steps():
-  S = []
-  # ---- Setup (needed so long-address, Cmd11 and Cmd21 steps can match) ----
-  S += [
-    _u("[Setup] Cmd0 - learn unique ID", 0, pre=0.5,
-       note="Learns the unique ID used by all long-address steps below."),
-    _u("[Setup] Cmd7 - save original polling address", 7, long=True, _save="poll",
-       note="Saved so it can be restored at the end of the scenario."),
-    _u("[Setup] Cmd12 - save original message", 12, long=True, _save="msg",
-       note="Saved for restore."),
-    _u("[Setup] Cmd13 - save original tag/descriptor/date", 13, long=True, _save="tag",
-       note="Saved for restore."),
-    _u("[Setup] Cmd16 - save original final assembly no.", 16, long=True, _save="asm",
-       note="Saved for restore."),
-    _u("[Setup] Cmd20 - save original long tag", 20, long=True, _save="ltag",
-       note="Saved for restore."),
-    _u("[Setup] Cmd18 - write test tag/descriptor/date", 18, _WR_TAG_DATA, long=True,
-       note="Writes UAL_TAG so Cmd11 can match it. Skipped effect if device is write-protected (RC=7)."),
-    _u("[Setup] Cmd22 - write test long tag", 22, UAL_LONG_TAG, long=True,
-       note="Writes UAL_LONG_TAG so Cmd21 can match it."),
+  step = functools.partial(_s, delay_pre=0.2, delay_post=0.1)
+  same_id = _all(_chk_cmd0_len, _chk_same_id("c0"))
+  S = [
+    dict(_discover("Learns the long address used below. The address in the GUI must be the device's own."),
+         save_as="c0"),
+    step("[Setup] Cmd15 - write-protect code, PV range", 15, check=_chk_len(17, 18), save_as="c15"),
+    step("[Setup] Cmd7 - original polling address", 7, expect_rc=0, save_as="poll"),
+    step("[Setup] Cmd12 - original message", 12, expect_rc=0, save_as="msg"),
+    step("[Setup] Cmd13 - original tag/descriptor/date", 13, expect_rc=0, save_as="tag"),
+    step("[Setup] Cmd16 - original final assembly no.", 16, expect_rc=0, save_as="asm"),
+    step("[Setup] Cmd20 - original long tag", 20, expect_rc=0, save_as="ltag"),
   ]
 
-  # ---- 3.1 UAL000: every universal command must be implemented (RC != 64) ----
-  n_ual000 = len(S)
+  # ---- 3.1 UAL000: every universal command is implemented. Valid requests; the
+  # write commands send the stored values back, so nothing changes. ----
+  for cmd, data in [(0, b""), (1, b""), (2, b""), (3, b""), (6, "poll"), (7, b""), (8, b""),
+                    (9, bytes([0, 1, 2, 3])), (11, ("tag", 0, 6)), (12, b""), (13, b""), (14, b""),
+                    (15, b""), (16, b""), (17, "msg"), (18, "tag"), (19, "asm"), (20, b""),
+                    (21, "ltag"), (22, "ltag"), (38, b""), (48, b"")]:
+    S.append(step(f"[3.1 UAL000] Cmd{cmd}", cmd, data_from=data, reject_rc=[64],
+                  note="Must be implemented (not RC 64). Response codes are checked in the tests below."))
+
+  # ---- 3.2 UAL001: process values agree ----
   S += [
-    _u("[3.1 UAL000] Cmd0",  0,  long=True, note="UAL000: RC must NOT be 64 (command not implemented)."),
-    _u("[3.1 UAL000] Cmd1",  1,  long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd2",  2,  long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd3",  3,  long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd6", 6, long=True, _data_from="poll",
-       note="UAL000: RC != 64. Writes back the original polling address / loop current mode (no change)."),
-    _u("[3.1 UAL000] Cmd7",  7,  long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd8",  8,  long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd9",  9,  bytes([0, 1, 2, 3]), long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd11", 11, _TAG_PACKED, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd12", 12, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd13", 13, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd14", 14, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd15", 15, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd16", 16, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd17", 17, _WR_MSG_DATA, long=True, note="UAL000: RC != 64 (RC 7 is fine if write-protected)."),
-    _u("[3.1 UAL000] Cmd18", 18, _WR_TAG_DATA, long=True, note="UAL000: RC != 64 (RC 7 is fine if write-protected)."),
-    _u("[3.1 UAL000] Cmd19", 19, UAL_ASSEMBLY, long=True, note="UAL000: RC != 64 (RC 7 is fine if write-protected)."),
-    _u("[3.1 UAL000] Cmd20", 20, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd21", 21, UAL_LONG_TAG, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd22", 22, UAL_LONG_TAG, long=True, note="UAL000: RC != 64 (RC 7 is fine if write-protected)."),
-    _u("[3.1 UAL000] Cmd38", 38, long=True, note="UAL000: RC != 64."),
-    _u("[3.1 UAL000] Cmd48", 48, long=True, note="UAL000: RC != 64."),
+    step("[3.2 UAL001] Cmd1 - PV", 1, check=_chk_len(5), save_as="c1"),
+    step("[3.2 UAL001] Cmd2 - loop current, percent of range", 2, check=_chk_len(8), save_as="c2"),
+    step("[3.2 UAL001] Cmd3 - agrees with Cmd1 and Cmd2", 3, check=_chk_cmd3,
+         note="Same PV units, PV and loop current within 2 % of the range."),
+    step("[3.2 UAL001] Cmd14 - units agree with Cmd1", 14, check=_all(_chk_len(16), _chk_units_of_cmd1(3))),
   ]
 
-  for st in S[n_ual000:]:
-    st["reject_rc"] = [64]   # UAL000 fails if any command is "not implemented"
-
-  # ---- 3.2 UAL001: Commands 1, 2, 3 ----
+  # ---- 3.3 UAL003: polling address ----
+  poll = functools.partial(_if_known, "poll")
+  for n in UAL_POLL_ADDRESSES:
+    loop = bytes([n, 1])
+    S += [
+      step(f"[3.3 UAL003A] Cmd6 - polling address {n}", 6, data_from=poll(loop), expect_rc=_wp_expect(),
+           expect_payload=_wp_echo(loop)),
+      step(f"[3.3 UAL003A] Cmd7 - polling address {n}", 7, expect_rc=0, expect_payload=_wp_stored("poll", loop)),
+    ]
+    if n != 63:                          # the BUOS does not answer 63 on a short frame
+      S.append(step(f"[3.3 UAL003A] Cmd0 short addr {n}", 0, use_long=False, _addr=n, expect_rc=0,
+                    note="The device answers at its new polling address."))
   S += [
-    _u("[3.2 UAL001] Cmd1 - PV (short)",     1, note="UAL001: PV unit code + float. Expect 5 data bytes."),
-    _u("[3.2 UAL001] Cmd1 - PV (long)",      1, long=True, note="Same via long address."),
-    _u("[3.2 UAL001] Cmd2 - current/%range", 2, note="UAL001: loop current + percent of range (8 data bytes)."),
-    _u("[3.2 UAL001] Cmd2 (long)",           2, long=True),
-    _u("[3.2 UAL001] Cmd3 - dynamic vars",   3, note="UAL001: loop current + up to 4 (unit,float) pairs. Values consistent with Cmd1/Cmd2."),
-    _u("[3.2 UAL001] Cmd3 (long)",           3, long=True),
+    step("[3.3 UAL003B] Cmd6 - polling address 64 is invalid", 6, data_from=poll(bytes([64, 1])),
+         expect_rc=_wp_expect(2), expect_payload=b""),
+    step("[3.3 UAL003B] Cmd6 - no request data", 6, data_from=poll(b""), expect_rc=_wp_expect(5),
+         expect_payload=b""),
+    step("[3.3 UAL003B] Cmd6 - loop current mode 2 is invalid", 6, data_from=poll(bytes([1, 2])),
+         expect_rc=_wp_expect(12), expect_payload=b""),
+    step("[3.3 UAL003B] Cmd7 - unchanged", 7, expect_rc=0, expect_payload=_wp_stored("poll", loop)),
+    step("[3.3 UAL003B] Cmd6 - original address, one extra byte is accepted", 6,
+         data_from=lambda saved: saved["poll"] + b"\x00", expect_rc=_wp_expect(), expect_payload=_wp_echo("poll")),
+    step("[3.3 UAL003B] Cmd0 short addr - answers at the original address", 0, use_long=False, expect_rc=0),
   ]
 
-  # ---- 3.3 UAL003: Commands 6 and 7 (polling address) ----
+  # ---- 3.4 UAL004: Cmd11 ----
   S += [
-    _u("[3.3 UAL003] Cmd7 - read loop config (before)", 7, long=True,
-       note="Records current polling address + loop current mode."),
-    _u("[3.3 UAL003] Cmd6 - write poll addr = %d" % UAL_POLL_TEST, 6, bytes([UAL_POLL_TEST, 1]), long=True,
-       note="Long-addr write so it works regardless of current polling address."),
-    _u("[3.3 UAL003] Cmd7 - confirm new address", 7, long=True, pre=0.5,
-       note="Response must report the new polling address."),
-    _u("[3.3 UAL003] Cmd0 short @ new addr %d" % UAL_POLL_TEST, 0, pre=0.5, _addr=UAL_POLL_TEST,
-       note="Device must now answer short-frame polling at the new address."),
-    _u("[3.3 UAL003] Cmd6 - restore original poll addr", 6, long=True, _data_from="poll",
-       note="Restores the address saved in setup so remaining steps use the UI poll address."),
-    _u("[3.3 UAL003] Cmd7 - confirm restored", 7, long=True, pre=0.5),
-    _u("[3.3 UAL003] Cmd0 short @ restored addr", 0, pre=0.5,
-       note="Uses the UI 'Poll addr' - must equal the device's original polling address."),
+    step("[3.4 UAL004] Cmd11 - matching tag", 11, data_from=("tag", 0, 6), check=same_id,
+         note="Same identity data as Cmd0."),
+    step("[3.4 UAL004] Cmd11 - wrong tag (expect NO response)", 11, WRONG_TAG, expect_no_response=True,
+         timeout=SILENCE_S),
   ]
 
-  # ---- 3.4 UAL004: Command 11 ----
+  # ---- 3.5-3.8: write commands and their read commands ----
+  # The counter is checked before the message is sent again with an extra byte: whether an
+  # unchanged value may count is UAL038A's question (scenario 22)
+  message = _write_test(step, "3.5 UAL005", 12, 17, "message", "msg", UAL_MSG)
+  S.append(step("[3.5 UAL005] Cmd0 - counter before", 0, expect_rc=0, save_as="c0_msg"))
+  S += message[:3]
+  S.append(step("[3.5 UAL005] Cmd0 - one configuration change counted", 0, check=_chk_counter("c0_msg", 1),
+                note="The write counts, the short request does not."))
+  S += message[3:]
+  S += _write_test(step, "3.6 UAL006", 13, 18, "tag/descriptor/date", "tag", UAL_C18)
   S += [
-    _u("[3.4 UAL004] Cmd11 - matching tag (long)", 11, _TAG_PACKED, long=True,
-       note="Response data must be identical to Cmd0 (manufacturer, type, revs, device ID)."),
-    _u("[3.4 UAL004] Cmd0 - compare with Cmd11", 0, long=True,
-       note="Compare identity fields with the Cmd11 result above."),
+    step("[3.7 UAL007] Cmd14 - transducer information", 14, check=_chk_len(16)),
+    step("[3.7 UAL007] Cmd15 - output information", 15,
+         check=_all(_chk_len(17, 18), _chk_units_of_cmd1(2), _chk_wp_code),
+         note="Range units as Cmd1 and Cmd14, valid write-protect code."),
+  ]
+  S += _write_test(step, "3.8 UAL008", 16, 19, "final assembly no.", "asm", UAL_FAN)
+
+  # ---- 3.9 UAL009: write protect ----
+  for cmd, key in ((6, "poll"), (17, "msg"), (18, "tag"), (19, "asm"), (22, "ltag")):
+    S.append(step(f"[3.9 UAL009] Cmd{cmd} write attempt", cmd, data_from=key,
+                  expect_rc=_wp_expect(show_info=cmd == 6), expect_payload=_wp_echo(key),
+                  note="Original value. RC 7 and no data if write-protected (Cmd15 byte 15 = 1)."))
+
+  # ---- 3.10 UAL010: Cold Start (set after power-up: scenarios 15 and 23) ----
+  S += [
+    step("[3.10 UAL010] Cmd0 primary - Cold Start clear", 0, expect_rc=0, expect_status_clear=ST_COLD_START,
+         note="This master has been answered many times."),
+    step("[3.10 UAL010] Cmd0 secondary - may still be set", 0, master="secondary", expect_rc=0),
+    step("[3.10 UAL010] Cmd0 secondary - Cold Start clear", 0, master="secondary", expect_rc=0,
+         expect_status_clear=ST_COLD_START),
   ]
 
-  # ---- 3.5 UAL005: Commands 12 and 17 ----
+  # ---- 3.11 UAL011: Cmd9 ----
+  # RC 14 = warning "Dynamic Variables Returned for Device Variables": the full
+  # response is still returned (device maps codes 0-3 to PV..QV)
+  for what, codes in (("codes 0..3", [0, 1, 2, 3]), ("codes 246..249 (PV..QV)", [246, 247, 248, 249]),
+                      ("one code", [0])):
+    S.append(step(f"[3.11 UAL011A] Cmd9 - {what}", 9, bytes(codes), expect_rc=CMD9_RC, check=_chk_cmd9(codes)))
+  dynamic = [244, 245, 246, 247, 248, 249]
   S += [
-    _u("[3.5 UAL005] Cmd12 - read message (before)", 12, note="24 data bytes (32 packed chars)."),
-    _u("[3.5 UAL005] Cmd17 - write message", 17, _WR_MSG_DATA, post=0.4,
-       note="Writes UAL_MESSAGE. RC=7 means device is write-protected (see 3.9)."),
-    _u("[3.5 UAL005] Cmd12 - read back", 12,
-       note="Must return the message just written."),
+    step("[3.11 UAL011B] Cmd2 - loop current, percent of range", 2, check=_chk_len(8), save_as="c2"),
+    step("[3.11 UAL011B] Cmd3 - dynamic variables", 3, check=_chk_len(9, 14, 19, 24), save_as="c3"),
+    step("[3.11 UAL011B] Cmd9 - agrees with Cmd2 and Cmd3", 9, bytes(dynamic), expect_rc=CMD9_RC,
+         check=_all(_chk_cmd9(dynamic), _chk_cmd9_values), note="Codes 244-249: %, mA, PV, SV, TV, QV."),
+    step("[3.11 UAL011C] Cmd9 - time stamp", 9, b"\x00", expect_rc=CMD9_RC, check=_chk_len(13), save_as="t1"),
+    step("[3.11 UAL011C] Cmd9 - time stamp has advanced", 9, b"\x00", expect_rc=CMD9_RC,
+         check=_all(_chk_len(13), _chk_time_stamp)),
   ]
 
-  # ---- 3.6 UAL006: Commands 13 and 18 ----
+  # ---- 3.12 - 3.15 ----
+  S.append(step("[3.12 UAL012] Cmd8 - dynamic variable classification", 8, check=_chk_cmd8))
+  S += _write_test(step, "3.13 UAL013A", 20, 22, "long tag", "ltag", UAL_LONG_TAG)
   S += [
-    _u("[3.6 UAL006] Cmd13 - read tag/desc/date (before)", 13, note="21 data bytes."),
-    _u("[3.6 UAL006] Cmd18 - write tag/desc/date", 18, _WR_TAG_DATA, post=0.4,
-       note="Writes UAL_TAG / UAL_DESC / UAL_DATE."),
-    _u("[3.6 UAL006] Cmd13 - read back", 13,
-       note="Tag, descriptor and date must match the values written."),
+    step("[3.14 UAL014] Cmd0 short", 0, use_long=False, check=_all(_chk_cmd0_fields, same_id)),
+    step("[3.14 UAL014] Cmd0 long", 0, check=_all(_chk_cmd0_fields, same_id),
+         note="Every field valid. Device ID 0: the unit has no serial number programmed."),
+    step("[3.14 UAL014] Cmd0 secondary master", 0, master="secondary", check=same_id),
+    step("[3.15 UAL015] Cmd20 - current long tag", 20, expect_rc=0, save_as="ltag_now"),
+    step("[3.15 UAL015] Cmd21 - matching long tag", 21, data_from="ltag_now", check=same_id,
+         note="Same identity data as Cmd0."),
+    step("[3.15 UAL015] Cmd21 - wrong long tag (expect NO response)", 21, WRONG_LONG_TAG,
+         expect_no_response=True, timeout=SILENCE_S),
   ]
 
-  # ---- 3.7 UAL007: Commands 14 and 15 ----
+  # ---- 3.16 UAL038: Configuration Changed (details: scenarios 12 and 22) ----
+  counter = {"offset": CCC_OFFSET, "ref": "c0_cfg", "delta": 0}
   S += [
-    _u("[3.7 UAL007] Cmd14 - PV transducer info", 14,
-       note="Sensor S/N, limits units, upper/lower sensor limits, min span."),
-    _u("[3.7 UAL007] Cmd14 (long)", 14, long=True),
-    _u("[3.7 UAL007] Cmd15 - output info", 15,
-       note="Alarm select, transfer function, range units, upper/lower range, damping, write-protect code, private-label distributor."),
-    _u("[3.7 UAL007] Cmd15 (long)", 15, long=True),
+    step("[3.16 UAL038] Cmd0 primary - Configuration Changed set", 0, check=_chk_config_changed,
+         save_as="c0_cfg"),
+    step("[3.16 UAL038] Cmd38 primary", 38, expect_rc=0, expect_status_clear=ST_CONFIG_CHANGED,
+         expect_payload=("c0_cfg", CCC_OFFSET, CCC_OFFSET + 2)),
+    step("[3.16 UAL038] Cmd0 primary - clear, counter unchanged", 0, expect_rc=0,
+         expect_status_clear=ST_CONFIG_CHANGED, expect_u16=counter),
+    step("[3.16 UAL038] Cmd0 secondary - still set", 0, master="secondary", check=_chk_config_changed),
+    step("[3.16 UAL038] Cmd38 secondary", 38, master="secondary", expect_rc=0,
+         expect_status_clear=ST_CONFIG_CHANGED),
+    step("[3.16 UAL038] Cmd0 secondary - clear", 0, master="secondary", expect_rc=0,
+         expect_status_clear=ST_CONFIG_CHANGED),
   ]
 
-  # ---- 3.8 UAL008: Commands 16 and 19 ----
-  S += [
-    _u("[3.8 UAL008] Cmd16 - read final assembly (before)", 16, note="3 data bytes."),
-    _u("[3.8 UAL008] Cmd19 - write final assembly", 19, UAL_ASSEMBLY, post=0.4,
-       note="Writes UAL_ASSEMBLY."),
-    _u("[3.8 UAL008] Cmd16 - read back", 16,
-       note="Must return the value just written."),
-  ]
+  # ---- 3.17 UAL048A: ten equal Cmd48 responses ----
+  S.append(step("[3.17 UAL048A] Cmd48 - 1 of 10", 48, check=_chk_cmd48, save_as="c48"))
+  S += [step(f"[3.17 UAL048A] Cmd48 - {i} of 10", 48, delay_pre=0.05, delay_post=0.0, expect_rc=0,
+             expect_payload="c48", note="Same data as the first response.") for i in range(2, 11)]
 
-  # ---- 3.9 UAL009: Write protect ----
+  # ---- restore ----
+  for cmd, key, what in ((6, "poll", "original polling address"), (17, "msg", "original message"),
+                         (18, "tag", "original tag/descriptor/date"), (19, "asm", "original final assembly no."),
+                         (22, "ltag", "original long tag")):
+    S.append(step(f"[Restore] Cmd{cmd} - {what}", cmd, data_from=key, expect_rc=_wp_expect(),
+                  expect_payload=_wp_echo(key)))
   S += [
-    _u("[3.9 UAL009] Cmd15 - read write-protect code", 15, _save="wp",
-       note="Write-protect code is Cmd15 data byte 15: 0 = no, 1 = yes, 250 = not used. If 1, every write below must return RC=7."),
-    _u("[3.9 UAL009] Cmd6 write attempt",  6,  long=True, _data_from="poll", expect_rc=_wp_expect(True), note="RC=7 expected if write-protected."),
-    _u("[3.9 UAL009] Cmd17 write attempt", 17, _WR_MSG_DATA, expect_rc=_wp_expect(), note="RC=7 expected if write-protected."),
-    _u("[3.9 UAL009] Cmd18 write attempt", 18, _WR_TAG_DATA, expect_rc=_wp_expect(), note="RC=7 expected if write-protected."),
-    _u("[3.9 UAL009] Cmd19 write attempt", 19, UAL_ASSEMBLY, expect_rc=_wp_expect(), note="RC=7 expected if write-protected."),
-    _u("[3.9 UAL009] Cmd22 write attempt", 22, UAL_LONG_TAG, long=True, expect_rc=_wp_expect(), note="RC=7 expected if write-protected."),
-    _u("[3.9 UAL009] Cmd0 - verify still alive", 0),
+    step("[Restore] Cmd38 primary - clear Configuration Changed", 38, expect_rc=0),
+    step("[Restore] Cmd38 secondary - clear Configuration Changed", 38, master="secondary", expect_rc=0),
+    step("[Restore] Cmd0 short addr - final check", 0, use_long=False, expect_rc=0, delay_post=NV_SAVE_WAIT_S),
   ]
-
-  # ---- 3.10 UAL010: Cold start bit ----
-  S += [
-    _u("[3.10 UAL010] Cmd0 - check cold start bit", 0, pre=0.5,
-       note="Cold start (ST2 0x20) is only set after a power cycle. Power-cycle DUT and run this scenario right away for a meaningful result."),
-    _u("[3.10 UAL010] Cmd0 - bit must be clear", 0,
-       note="Cold start bit must be cleared after the first exchange."),
-  ]
-
-  # ---- 3.11 UAL011: Command 9 ----
-  S += [
-    _u("[3.11 UAL011] Cmd9 - slots 0..3", 9, bytes([0, 1, 2, 3]), note="Each variable: code, class, units, float, status. Response must echo requested codes."),
-    _u("[3.11 UAL011] Cmd9 - dynamic vars PV/SV/TV/QV (246..249)", 9, bytes([246, 247, 248, 249])),
-    _u("[3.11 UAL011] Cmd9 - single var", 9, bytes([0]), note="Minimal request (1 variable)."),
-    _u("[3.11 UAL011] Cmd9 (long)", 9, bytes([0, 1, 2, 3]), long=True),
-  ]
-
-  # ---- 3.12 UAL012: Command 8 ----
-  S += [
-    _u("[3.12 UAL012] Cmd8 - dynamic variable classification", 8,
-       note="4 data bytes: classification codes for PV/SV/TV/QV."),
-    _u("[3.12 UAL012] Cmd8 (long)", 8, long=True),
-  ]
-
-  # ---- 3.13 UAL013: Commands 20 and 22 ----
-  S += [
-    _u("[3.13 UAL013] Cmd20 - read long tag (before)", 20, note="32 data bytes."),
-    _u("[3.13 UAL013] Cmd22 - write long tag", 22, UAL_LONG_TAG, long=True, post=0.4,
-       note="Writes UAL_LONG_TAG (32 bytes, space padded)."),
-    _u("[3.13 UAL013] Cmd20 - read back", 20, note="Must match the long tag written."),
-  ]
-
-  # ---- 3.14 UAL014: Command 0 ----
-  S += [
-    _u("[3.14 UAL014] Cmd0 (short)", 0, pre=0.5, note="Expect 0xFE expansion code, HART revision, device IDs."),
-    _u("[3.14 UAL014] Cmd0 (long)",  0, long=True, note="Must return same identity as short frame."),
-    _u("[3.14 UAL014] Cmd0 (secondary master)", 0, master="secondary",
-       note="Secondary-master frame must also be answered."),
-  ]
-
-  # ---- 3.15 UAL015: Command 21 ----
-  S += [
-    _u("[3.15 UAL015] Cmd21 - matching long tag", 21, UAL_LONG_TAG, long=True,
-       note="Response data identical to Cmd0."),
-    _u("[3.15 UAL015] Cmd0 - compare with Cmd21", 0, long=True),
-  ]
-
-  # ---- 3.16 UAL038: Command 38 ----
-  S += [
-    _u("[3.16 UAL038] Cmd0 - config-changed bit (before)", 0,
-       note="After the earlier writes, ST2 'Configuration changed' (0x40) is expected to be set."),
-    _u("[3.16 UAL038] Cmd38 - reset configuration changed flag", 38, long=True,
-       note="HART 7 devices may expect the 2-byte config change counter; if RC=5 add it from Cmd0 bytes 14-15."),
-    _u("[3.16 UAL038] Cmd0 - config-changed bit must be clear", 0, pre=0.5,
-       note="'Configuration changed' bit must now be cleared."),
-  ]
-
-  # ---- 3.17 UAL048: Command 48 ----
-  S += [
-    _u("[3.17 UAL048] Cmd48 - additional device status", 48,
-       note="Expect >= 9 status bytes (HART 6/7). Check byte 0-5 specific status, byte 6 ext device status, byte 7 op mode, byte 8 standardized status 0."),
-    _u("[3.17 UAL048] Cmd48 (long)", 48, long=True),
-    _u("[3.17 UAL048] Cmd0 - 'More status available' bit", 0,
-       note="If ST2 0x10 is set, Cmd48 must return non-zero status."),
-  ]
-  # ---- Teardown: restore the original device values saved in setup ----
-  S += [
-    _u("[Restore] Cmd6 - original polling address", 6, long=True, _data_from="poll", post=0.4,
-       note="Writes back the Cmd7 value captured in setup."),
-    _u("[Restore] Cmd17 - original message", 17, long=True, _data_from="msg", post=0.4),
-    _u("[Restore] Cmd18 - original tag/descriptor/date", 18, long=True, _data_from="tag", post=0.4),
-    _u("[Restore] Cmd19 - original final assembly no.", 19, long=True, _data_from="asm", post=0.4),
-    _u("[Restore] Cmd22 - original long tag", 22, long=True, _data_from="ltag", post=0.4),
-    _u("[Restore] Cmd38 - clear config-changed flag", 38, long=True,
-       note="The restore writes set 'Configuration changed' again; clear it. Add the 2-byte counter if RC=5."),
-    _u("[Restore] Cmd0 - final check", 0, pre=0.5,
-       note="Device should answer at its original polling address."),
-  ]
-  # ---- Response content checks (pass/fail) ----
-  i = next(k for k, st in enumerate(S) if st["label"].startswith("[3.3 UAL003] Cmd6 - write poll addr"))
-  S.insert(i, _u("[3.3 UAL003] Cmd0 - config counter (before Cmd6)", 0, long=True, _save="cnt6",
-                 note="Saves the configuration change counter to see whether Cmd6 changes it."))
-  _attach(S, "[3.2 UAL001] Cmd1 - PV (short)", _save="pv")
-  _attach(S, "[3.3 UAL003] Cmd0 short @ new addr", check=_chk_cmd6_counter)
-  _attach(S, "[3.4 UAL004] Cmd11 - matching tag", _save="id11", check=_chk_cmd0_len)
-  _attach(S, "[3.4 UAL004] Cmd0 - compare with Cmd11", check=_chk_same_id("id11"))
-  _attach(S, "[3.7 UAL007] Cmd15 - output info", check=_chk_range_units)
-  # Cmd9 RC 14 = Warning "Dynamic Variables Returned for Device Variables":
-  # the full response is still returned (device maps codes 0-3 to PV..QV)
-  CMD9_RC = [0, 14]
-  _attach(S, "[3.11 UAL011] Cmd9 - slots 0..3", expect_rc=CMD9_RC, check=_chk_cmd9([0, 1, 2, 3]))
-  _attach(S, "[3.11 UAL011] Cmd9 - dynamic vars", expect_rc=CMD9_RC, check=_chk_cmd9([246, 247, 248, 249]))
-  _attach(S, "[3.11 UAL011] Cmd9 - single var", expect_rc=CMD9_RC, check=_chk_cmd9([0]))
-  _attach(S, "[3.11 UAL011] Cmd9 (long)", expect_rc=CMD9_RC, check=_chk_cmd9([0, 1, 2, 3]))
-  _attach(S, "[3.12 UAL012] Cmd8 - dynamic variable classification", check=_chk_cmd8)
-  _attach(S, "[3.12 UAL012] Cmd8 (long)", check=_chk_cmd8)
-  _attach(S, "[3.14 UAL014] Cmd0 (short)", _save="id0", check=_chk_cmd0_len)
-  _attach(S, "[3.14 UAL014] Cmd0 (long)", check=_all(_chk_cmd0_len, _chk_same_id("id0")))
-  _attach(S, "[3.14 UAL014] Cmd0 (secondary master)", check=_all(_chk_cmd0_len, _chk_same_id("id0")))
-  _attach(S, "[3.15 UAL015] Cmd21 - matching long tag", _save="id21", check=_chk_cmd0_len)
-  _attach(S, "[3.15 UAL015] Cmd0 - compare with Cmd21", check=_chk_same_id("id21"))
-  _attach(S, "[3.16 UAL038] Cmd0 - config-changed bit (before)", _save="c0")
-  _attach(S, "[3.16 UAL038] Cmd38 - reset configuration changed flag", check=_chk_cmd38_counter)
   return S
 
 
@@ -535,9 +627,10 @@ def _cp_slots(codes):
   return check
 
 
-def _cp_c54(code, tsn_from=None):
+def _cp_c54(code, tsn=None):
   """Cmd54 check: HART 7 layout (28 bytes), code echoed, units = Cmd33 units
-  of the same variable. Classification 0 (Not Yet Classified) is reported as info."""
+  of the same variable, transducer S/N = `tsn` (saved values -> 3 bytes).
+  Classification 0 (Not Yet Classified) is reported as info."""
   def check(parsed, saved):
     p = parsed.get("payload", b"")
     if len(p) != 28:
@@ -547,23 +640,29 @@ def _cp_c54(code, tsn_from=None):
     c33 = saved.get("c33_all")
     if c33 and code <= 3 and p[4] != c33[6 * code + 1]:
       return False, f"units {p[4]} differ from Cmd33 units {c33[6 * code + 1]}"
-    if tsn_from is not None and p[1:4] != resolve_tsn(saved, tsn_from):
-      return False, f"transducer S/N {p[1:4].hex(' ')}, expected {resolve_tsn(saved, tsn_from).hex(' ')}"
+    if tsn is not None and p[1:4] != tsn(saved):
+      return False, f"transducer S/N {p[1:4].hex(' ')}, expected {tsn(saved).hex(' ')}"
     info = "" if p[21] else "classification 0 (Not Yet Classified)"
     return True, info
   return check
 
 
-def resolve_tsn(saved, ref):
-  return ref if isinstance(ref, (bytes, bytearray)) else saved[ref][0:3]
+def _chk_status_kept(bit, name, key):
+  """This device status bit is as in the response whose status was saved under `key`."""
+  def fn(parsed, saved):
+    before, now = ("set" if status & bit else "clear" for status in (saved[key][1], parsed["st2"]))
+    return now == before, "" if now == before else f"{name} is {now}, was {before}"
+  return fn
 
 
 def _cp_steps():
+  tsn = _other("orig14", CP_TSN)
+  preambles = functools.partial(_if_known, "c0_before")
   steps = [
     _discover(),
     _s("[Setup] Cmd0 - counter, preambles", 0, expect_rc=0, save_as="c0_before"),
     _s("[Setup] Cmd14 - original PV transducer S/N", 14, expect_rc=0, save_as="orig14"),
-    _s("[Setup] Cmd1 - PV units", 1, expect_rc=0, save_as="c1"),
+    _s("[Setup] Cmd1 - PV units", 1, expect_rc=0, save_as="c1", save_status_as="st_before"),
     # ---- 7.1 Cmd33 ----
     _s("[33] Cmd33 - 4 Device Variables 0..3", 33, bytes([0, 1, 2, 3]),
        check=_cp_slots([0, 1, 2, 3]), save_as="c33_all"),
@@ -580,7 +679,7 @@ def _cp_steps():
        expect_payload=bytes([0, 1, 2, 3]),
        note="BUOS: fixed mapping PV-QV = Device Variables 0-3."),
     # ---- 7.20 Cmd54 ----
-    _s("[54] Cmd54 - Device Variable 0", 54, bytes([0]), check=_cp_c54(0, tsn_from="orig14")),
+    _s("[54] Cmd54 - Device Variable 0", 54, bytes([0]), check=_cp_c54(0, lambda saved: saved["orig14"][:3])),
     _s("[54] Cmd54 - Device Variable 1", 54, bytes([1]), check=_cp_c54(1)),
     _s("[54] Cmd54 - Device Variable 2", 54, bytes([2]), check=_cp_c54(2)),
     _s("[54] Cmd54 - Device Variable 3", 54, bytes([3]), check=_cp_c54(3)),
@@ -594,27 +693,25 @@ def _cp_steps():
     # ---- 7.10 Cmd44 ----
     _s("[44] Cmd44 - current PV units accepted", 44, data_from=("c1", 0, 1), expect_rc=0,
        expect_payload=("c1", 0, 1)),
-    _s("[44] Cmd44 - units 250 (Not Used) -> RC 2", 44, bytes([250]), expect_rc=2),
+    _s("[44] Cmd44 - units 250 (Not Used) -> RC 2", 44, data_from=_if_known("c1", bytes([250])), expect_rc=2),
     _s("[44] Cmd44 - no request bytes -> RC 5", 44, b"", expect_rc=5),
     _s("[44] Cmd1 - PV units unchanged", 1, expect_rc=0, payload_slice=(0, 1),
        expect_payload=("c1", 0, 1)),
     # ---- 7.15 Cmd49 ----
     _s("[49] Cmd0 - counter before Cmd49", 0, expect_rc=0, save_as="c0_pre49"),
-    _s("[49] Cmd49 - write transducer S/N 0x123456", 49, CP_TSN, expect_rc=0,
-       expect_payload=CP_TSN),
+    _s("[49] Cmd49 - write test transducer S/N", 49, data_from=tsn, expect_rc=0, expect_payload=tsn),
+    _s("[49] Cmd49 - 2 bytes -> RC 5", 49, data_from=_short(tsn, 2), expect_rc=5),
     _s("[49] Cmd0 - counter +1, Config Changed set", 0, expect_rc=0,
        expect_status_set=ST_CONFIG_CHANGED,
        expect_u16={"offset": CCC_OFFSET, "ref": "c0_pre49", "delta": 1}),
     _s("[49] Cmd14 - PV transducer S/N", 14, expect_rc=0, payload_slice=(0, 3),
-       expect_payload=CP_TSN),
-    _s("[49] Cmd54 - transducer S/N of Device Variable 0", 54, bytes([0]),
-       check=_cp_c54(0, tsn_from=CP_TSN)),
-    _s("[49] Cmd49 - 2 bytes -> RC 5", 49, CP_TSN[:2], expect_rc=5),
+       expect_payload=tsn, note="The first write is stored, the short one is not."),
+    _s("[49] Cmd54 - transducer S/N of Device Variable 0", 54, bytes([0]), check=_cp_c54(0, tsn)),
     # ---- 7.23 Cmd59 ----
-    _s("[59] Cmd59 - 21 preambles -> RC 3", 59, bytes([21]), expect_rc=3),
-    _s("[59] Cmd59 - 4 preambles -> RC 4", 59, bytes([4]), expect_rc=4),
-    _s("[59] Cmd59 - no request bytes -> RC 5", 59, b"", expect_rc=5),
-    _s("[59] Cmd59 - 8 preambles", 59, bytes([8]), expect_rc=0, expect_payload=bytes([8])),
+    _s("[59] Cmd59 - 21 preambles -> RC 3", 59, data_from=preambles(bytes([21])), expect_rc=3),
+    _s("[59] Cmd59 - 4 preambles -> RC 4", 59, data_from=preambles(bytes([4])), expect_rc=4),
+    _s("[59] Cmd59 - no request bytes -> RC 5", 59, data_from=preambles(b""), expect_rc=5),
+    _s("[59] Cmd59 - 8 preambles", 59, data_from=preambles(bytes([8])), expect_rc=0, expect_payload=bytes([8])),
     _s("[59] Cmd0 - response preambles = 8", 0, expect_rc=0, payload_slice=(12, 13),
        expect_payload=bytes([8])),
   ]
@@ -624,10 +721,13 @@ def _cp_steps():
                     note="BUOS: not implemented (the device would not apply it)."))
   steps += [
     _s("[NI] Cmd2 - device still answers, loop current not fixed", 2, expect_rc=0,
-       expect_status_clear=0x08),
+       check=_chk_status_kept(ST_LOOP_FIXED, "Loop Current Fixed", "st_before"),
+       note="Loop Current Fixed as before (it is set if Cmd6 has turned loop current signaling off)."),
     # ---- restore ----
     _s("[Restore] Cmd49 - original transducer S/N", 49, data_from=("orig14", 0, 3),
        expect_rc=0, expect_payload=("orig14", 0, 3)),
+    _s("[Restore] Cmd44 - original PV units", 44, data_from=("c1", 0, 1), expect_rc=0,
+       expect_payload=("c1", 0, 1), note="Only a change if the device has accepted other units."),
     _s("[Restore] Cmd59 - original response preambles", 59, data_from=("c0_before", 12, 13),
        expect_rc=0, expect_payload=("c0_before", 12, 13)),
     _s("[Restore] Cmd38 primary - clear Config Changed", 38, expect_rc=0),
@@ -635,6 +735,358 @@ def _cp_steps():
        expect_rc=0, delay_post=NV_SAVE_WAIT_S),
   ]
   return steps
+
+
+# ---------------------------------------------------------------------------
+# Scenario 21: data link layer (HART Test System, DLL tests)
+# ---------------------------------------------------------------------------
+LONG_ACK = 0x86
+FRAME_TYPES = {1: "BACK", 2: "STX", 6: "ACK"}      # delimiter bits 2-0
+STX = 2
+
+
+def _embedded_request(saved):
+  """A complete, valid Cmd0 request to this device, to be hidden in the data of
+  another frame (DLL003)."""
+  c0 = saved["c0"]
+  body = bytes([0x82, 0x80 | c0[1] & 0x3F, c0[2]]) + c0[9:12] + b"\x00\x00"
+  return b"\xff" * 6 + body + bytes([functools.reduce(operator.xor, body)])
+
+
+def _dll_steps():
+  step = functools.partial(_s, delay_pre=0.1, delay_post=0.0)
+  silent = {"expect_no_response": True, "timeout": SILENCE_S}
+  bad_check = {"_corrupt_cs": True, "expect_comm_error": COMM_BAD_CHECK_BYTE}
+  S = [
+    dict(_discover(), save_as="c0"),
+    step("[Setup] Cmd12 - original message", 12, expect_rc=0, save_as="orig12"),
+    step("[Setup] Cmd13 - own tag", 13, expect_rc=0, save_as="orig13"),
+  ]
+
+  # ---- DLL002: all frame types (bits 2-0) and physical layer types (bits 4-3) ----
+  for is_long in (False, True):
+    for phys in range(4):
+      for ftype in range(8):
+        delimiter = is_long << 7 | phys << 3 | ftype
+        name = (f"[DLL002] delimiter 0x{delimiter:02X} ({'long' if is_long else 'short'} "
+                f"{FRAME_TYPES.get(ftype, 'reserved type')})")
+        if ftype == STX:
+          S.append(step(name + " - answered", 0, use_long=is_long, delimiter=delimiter, expect_rc=0,
+                        note="A request is answered whatever the physical layer type (bits 4-3)."))
+        else:
+          # frames of a slave carry a response code and a device status
+          data = bytes(2) if ftype in FRAME_TYPES else b""
+          S.append(step(name + " - silent", 0, data, use_long=is_long, delimiter=delimiter,
+                        note="Not a request: a field device answers only STX frames.", **silent))
+
+  # ---- DLL003 ----
+  for n in (1, 2, 3):
+    S.append(step(f"[DLL003] request hidden in a frame with {n} expansion byte{'s'[:n - 1]} - silent", 0,
+                  data_from=_embedded_request, delimiter=LONG_ACK, expansion=bytes(n),
+                  note="The data looks like preambles and a request to this device. The device must read "
+                       "the outer frame to its end and ignore all of it.", **silent))
+
+  # ---- DLL004 ----
+  for cmd in (1, 2, 3, 20, 109):
+    S.append(step(f"[DLL004] Cmd{cmd} on the short address - silent", cmd, use_long=False,
+                  note="Cmd0 is the only command answered on a short (polling) address.", **silent))
+  S += [
+    step("[DLL004] Cmd0 on the short address - answered", 0, use_long=False, expect_rc=0),
+
+    # ---- DLL009 / DLL012: bad check byte ----
+    step("[DLL009/012] Cmd0 short, bad check byte", 0, use_long=False,
+         note="Communication status 0x88 (longitudinal parity error), no data.", **bad_check),
+    step("[DLL009/012] Cmd0 long, bad check byte", 0, **bad_check),
+    step("[DLL009/012] Cmd0 long, bad check byte, secondary master", 0, master="secondary", **bad_check),
+    step("[DLL009/012] Cmd17 write message, bad check byte", 17, data_from=W_MSG, **bad_check),
+    step("[DLL009/012] Cmd12 - message was not written", 12, expect_rc=0, expect_payload="orig12",
+         note="A command with a communication error must not be executed."),
+    step("[DLL009/012] Cmd11 broadcast, own tag, bad check byte - silent", 11,
+         data_from=("orig13", 0, 6), broadcast=True, _corrupt_cs=True,
+         note="The tag cannot be trusted: every device on the loop would answer.", **silent),
+    step("[DLL009/012] Cmd0 - answered again", 0, expect_rc=0),
+  ]
+
+  # ---- DLL035 ----
+  for n in (5, 10, 18):
+    S += [
+      step(f"[DLL035] Cmd59 - {n} response preambles", 59, data_from=_if_known("c0", bytes([n])), expect_rc=0,
+           expect_payload=bytes([n])),
+      step(f"[DLL035] Cmd0 - {n} preambles received", 0, expect_rc=0, expect_preambles=n,
+           payload_slice=(12, 13), expect_payload=bytes([n]),
+           note="Fewer: the first ones are lost, in the device while its carrier is still starting "
+                "or in the modem of this PC."),
+    ]
+
+  S += [
+    step("[Restore] Cmd59 - original response preambles", 59, data_from=("c0", 12, 13), expect_rc=0,
+         expect_payload=("c0", 12, 13)),
+    step("[Restore] Cmd17 - original message", 17, data_from="orig12", expect_rc=0,
+         expect_payload="orig12", note="Only a change if the frame with the bad check byte was executed."),
+    step("[Restore] Cmd38 primary - clear Config Changed", 38, expect_rc=0),
+    step("[Restore] Cmd38 secondary - clear Config Changed", 38, master="secondary", expect_rc=0,
+         delay_post=NV_SAVE_WAIT_S),
+  ]
+  return S
+
+
+# ---------------------------------------------------------------------------
+# Scenario 22: the requests behind the UAL and CAL tests that the BUOS failed
+# ---------------------------------------------------------------------------
+CMD9_TRUNCATED = 30                                # response code of Cmd9
+
+
+def _chk_cmd9_slots(n):
+  """UAL011A: a device returns up to 8 variables per request; a ninth code is an extra
+  byte. Only one that serves no more than 4 to 7 may truncate the response (RC 30)."""
+  def fn(parsed, saved):
+    served = min(n, 8)
+    if parsed["st1"] == CMD9_TRUNCATED:
+      served = (len(_payload(parsed)) - 5) // 8
+      if not 4 <= served <= 7 or served >= n:
+        return False, f"RC 30 with {served} of {n} variables: only allowed for a device that serves 4 to 7"
+    return _chk_cmd9(bytes(served))(parsed, saved)
+  return fn
+
+
+def _write_step(step, uid, cmd, data, what, **kw):
+  """Write `data` (a ref); by default the response must return the same data."""
+  kw.setdefault("expect_payload", data)
+  return step(f"[{uid}] Cmd{cmd} {what}", cmd, data_from=data, expect_rc=0, **kw)
+
+
+_chk_more_status_kept = functools.partial(_chk_status_kept, ST_MORE_STATUS, "More Status Available")
+
+
+def _chk_condition_reported(parsed, saved):
+  """Remark if the handshake that follows has nothing to clear."""
+  if parsed["st2"] & ST_MORE_STATUS:
+    return True, ""
+  return True, "More Status Available is already clear (scenario 23 changes a condition)"
+
+
+def _reg_steps():
+  step = functools.partial(_s, delay_pre=0.1, delay_post=0.05)
+  write = functools.partial(_write_step, step)
+  poll = functools.partial(_if_known, "orig7")
+  counter = (CCC_OFFSET, CCC_OFFSET + 2)
+
+  def clear_flags(uid):
+    return [step(f"[{uid}] Cmd38 {master} - clear Configuration Changed", 38, master=master, expect_rc=0)
+            for master in ("primary", "secondary")]
+
+  S = [dict(_discover(), save_as="c0")]
+  S += [step(f"[Setup] Cmd{cmd} - {what}", cmd, expect_rc=0, save_as=key) for cmd, what, key in (
+    (7, "original polling address, loop current mode", "orig7"), (12, "original message", "orig12"),
+    (13, "tag/descriptor/date", "orig13"), (16, "final assembly no.", "orig16"), (20, "long tag", "orig20"),
+    (14, "transducer S/N", "orig14"), (1, "PV units", "c1"), (15, "range units", "c15"))]
+
+  # ---- loop current signaling: the reply to Cmd6 must show the new state ----
+  same_reply = "Loop Current Fixed must be right in this reply, not in the next one."
+  S += [
+    write("UAL003C", 6, poll(b"\x00\x00"), "00 00 - loop current signaling off",
+          expect_status_set=ST_LOOP_FIXED, note=same_reply),
+    step("[UAL003C] Cmd7 - signaling off", 7, expect_rc=0, expect_payload=b"\x00\x00",
+         expect_status_set=ST_LOOP_FIXED),
+    write("UAL003C", 6, poll(b"\x01\x01"), "01 01 - loop current signaling on",
+          expect_status_clear=ST_LOOP_FIXED, expect_status_set=ST_CONFIG_CHANGED, note=same_reply),
+    write("UAL003E", 6, poll(b"\x01"), "01 (HART 5 master) - signaling off", expect_payload=b"\x01\x00",
+          expect_status_set=ST_LOOP_FIXED, note="Without a mode byte an address other than 0 turns it off."),
+    write("UAL003E", 6, poll(b"\x00"), "00 (HART 5 master) - signaling on", expect_payload=b"\x00\x01",
+          expect_status_clear=ST_LOOP_FIXED),
+    write("UAL003E", 6, "orig7", "- original polling address"),
+  ]
+
+  # ---- Cmd9: number of variables ----
+  S += [step(f"[UAL011A] Cmd9 - {n} variable{'s'[:n - 1]}", 9, bytes(n), expect_rc=CMD9_RC + [CMD9_TRUNCATED],
+             check=_chk_cmd9_slots(n), note="A ninth code is an extra byte." if n == 9 else "")
+        for n in range(1, 10)]
+  S += [step(f"[UAL011A] Cmd9 - code {code} is invalid", 9, bytes([0, code]), expect_rc=2, expect_payload=b"")
+        for code in (251, 255)]
+
+  # ---- only a real change counts ----
+  S += clear_flags("UAL038A")
+  S.append(step("[UAL038A] Cmd0 - counter before", 0, expect_rc=0, save_as="c0_same"))
+  S += [write("UAL038A", cmd, ref, "- stored value again", expect_status_clear=ST_CONFIG_CHANGED,
+              note="Not a change: no Configuration Changed, counter stays.")
+        for cmd, ref in ((6, "orig7"), (17, "orig12"), (18, "orig13"), (19, "orig16"), (22, "orig20"),
+                         (49, ("orig14", 0, 3)), (59, ("c0", 12, 13)))]
+  S.append(step("[UAL038A] Cmd0 - counter unchanged", 0, expect_rc=0, expect_status_clear=ST_CONFIG_CHANGED,
+                expect_u16={"offset": CCC_OFFSET, "ref": "c0_same", "delta": 0}))
+
+  # ---- one Configuration Changed flag per master ----
+  S += clear_flags("UAL038C")
+  S += [
+    step("[UAL038C] Cmd0 - counter before", 0, expect_rc=0, save_as="c0_c"),
+    write("UAL038C", 17, W_MSG, "- new message", expect_status_set=ST_CONFIG_CHANGED,
+          note="Configuration Changed must be set in this reply."),
+    step("[UAL038C] Cmd0 primary - set, counter +1", 0, expect_rc=0, expect_status_set=ST_CONFIG_CHANGED,
+         expect_u16={"offset": CCC_OFFSET, "ref": "c0_c", "delta": 1}),
+    step("[UAL038C] Cmd0 secondary - set", 0, master="secondary", expect_rc=0, expect_status_set=ST_CONFIG_CHANGED),
+    step("[UAL038C] Cmd38 secondary", 38, master="secondary", expect_rc=0, expect_status_clear=ST_CONFIG_CHANGED),
+    step("[UAL038C] Cmd0 primary - still set", 0, expect_rc=0, expect_status_set=ST_CONFIG_CHANGED),
+    step("[UAL038C] Cmd0 secondary - clear", 0, master="secondary", expect_rc=0,
+         expect_status_clear=ST_CONFIG_CHANGED),
+  ]
+
+  # ---- Cmd38 with the configuration change counter ----
+  S += [
+    write("UAL038B", 17, "orig12", "- original message (a change again)"),
+    step("[UAL038B] Cmd0 - counter", 0, expect_rc=0, expect_status_set=ST_CONFIG_CHANGED, save_as="c0_b"),
+    step("[UAL038B] Cmd38 - 1 byte", 38, b"\x01", expect_rc=5, expect_payload=b"",
+         expect_status_set=ST_CONFIG_CHANGED, note="RC 5, no data; the flag stays set."),
+  ]
+  S += [step(f"[UAL038B] Cmd38 - counter {delta:+d}", 38,
+             data_u16={"ref": "c0_b", "offset": CCC_OFFSET, "delta": delta},
+             expect_rc=9, expect_payload=b"", expect_status_set=ST_CONFIG_CHANGED,
+             note="RC 9, no data (not even the counter); the flag stays set.") for delta in (-2, 1)]
+  S += [
+    step("[UAL038B] Cmd38 - matching counter", 38, data_from=("c0_b", *counter), expect_rc=0,
+         expect_payload=("c0_b", *counter), expect_status_clear=ST_CONFIG_CHANGED),
+    step("[UAL038B] Cmd0 - clear, counter unchanged", 0, expect_rc=0, expect_status_clear=ST_CONFIG_CHANGED,
+         expect_u16={"offset": CCC_OFFSET, "ref": "c0_b", "delta": 0}),
+  ]
+
+  # ---- Cmd48: a master resets More Status Available by sending the data back ----
+  S += [
+    step("[UAL048B] Cmd48 - status bytes", 48, check=_all(_chk_cmd48, _chk_condition_reported), save_as="c48",
+         save_status_as="st48"),
+    step("[UAL048B] Cmd0 secondary - More Status Available before", 0, master="secondary", expect_rc=0,
+         save_status_as="st_sec"),
+    step("[UAL048B] Cmd48 - 1 byte", 48, data_from=("c48", 0, 1), expect_rc=5, expect_payload=b"",
+         check=_chk_more_status_kept("st48"), note="RC 5, no data; More Status Available stays as it is."),
+    step("[UAL048B] Cmd48 - one bit differs", 48,
+         data_from=lambda saved: bytes([saved["c48"][0] ^ 0x80]) + saved["c48"][1:],
+         expect_rc=14, expect_payload="c48", check=_chk_more_status_kept("st48"),
+         note="RC 14 (warning) with the current data; More Status Available stays as it is."),
+    step("[UAL048B] Cmd48 - all bytes sent back", 48, data_from="c48", expect_rc=0, expect_payload="c48",
+         expect_status_clear=ST_MORE_STATUS, note="Resets More Status Available for this master."),
+    step("[UAL048B] Cmd0 - More Status Available clear", 0, expect_rc=0, expect_status_clear=ST_MORE_STATUS),
+    step("[UAL048B] Cmd0 secondary - More Status Available unchanged", 0, master="secondary",
+         check=_chk_more_status_kept("st_sec")),
+  ]
+
+  # ---- common practice commands ----
+  S += [
+    step("[CAL033] Cmd33 FF FF FF FF - invalid", 33, b"\xff" * 4, expect_rc=2, expect_payload=b""),
+    step("[CAL033] Cmd33 - code 251 is invalid", 33, bytes([0, 251]), expect_rc=2, expect_payload=b""),
+    step("[CAL033] Cmd33 - 5 codes, 4 variables returned", 33, bytes([0, 1, 2, 3, 0]), check=_cp_slots([0, 1, 2, 3])),
+  ]
+  S += [step(f"[CAL044] Cmd44 - units code {code} ({name}) is refused", 44, expect_rc=2, expect_payload=b"",
+             data_from=_if_known("c1", bytes([code])), note="BUOS: only the current PV units are accepted.")
+        for code, name in ((6, "psi"), (32, "degC"), (39, "mA"), (250, "not used"))]
+  S += [
+    step("[CAL044] Cmd44 - current units, one extra byte is accepted", 44,
+         data_from=lambda saved: saved["c1"][:1] + b"\x00", expect_rc=0, expect_payload=("c1", 0, 1)),
+    step("[CAL044] Cmd1 - units unchanged", 1, expect_rc=0, payload_slice=(0, 1), expect_payload=("c1", 0, 1)),
+    step("[CAL044] Cmd15 - units unchanged", 15, expect_rc=0, payload_slice=(2, 3), expect_payload=("c15", 2, 3)),
+  ]
+
+  S += [
+    write("Restore", 6, "orig7", "- original polling address"),
+    write("Restore", 17, "orig12", "- original message"),
+    write("Restore", 44, ("c1", 0, 1), "- original PV units"),
+    step("[Restore] Cmd38 primary - clear Configuration Changed", 38, expect_rc=0),
+    step("[Restore] Cmd38 secondary - clear Configuration Changed", 38, master="secondary", expect_rc=0),
+    step("[Restore] Cmd0 short addr - final check", 0, use_long=False, expect_rc=0, delay_post=NV_SAVE_WAIT_S),
+  ]
+  return S
+
+
+# ---------------------------------------------------------------------------
+# Scenario 23: the UAL tests that need an operator
+# ---------------------------------------------------------------------------
+def _prompt(what, text):
+  return {"label": f"Operator: {what}", "manual": text, "delay_post": 1.0}
+
+
+def _chk_new_condition(parsed, saved):
+  if parsed["st2"] & ST_MORE_STATUS:
+    return True, ""
+  return False, "More Status Available is clear: no condition has changed since the Cmd48 data was confirmed"
+
+
+def _chk_new_bit(parsed, saved):
+  """Cmd48 shows the condition that has set More Status Available (UAL048C, FP 3540)."""
+  ok = any(now & ~before for now, before in zip(_payload(parsed), saved["c48"]))
+  return ok, "" if ok else "no bit is set that was clear when the data was confirmed"
+
+
+def _power_steps():
+  step = functools.partial(_s, delay_pre=0.2, delay_post=0.1)
+  write = functools.partial(_write_step, step)
+  second = functools.partial(step, master="secondary")
+  poll = functools.partial(_if_known, "orig7")
+  S = [
+    _discover(),
+    step("[Setup] Cmd7 - original polling address, loop current mode", 7, expect_rc=0, save_as="orig7"),
+    second("[Setup] Cmd0 secondary - serve secondary once", 0, expect_rc=0),
+    write("UAL003D", 6, poll(b"\x05\x01"), "05 01 - polling address 5"),
+    write("UAL003D", 6, poll(b"\x05\x00"), "05 00 - loop current signaling off"),
+    step("[UAL038A] Cmd0 - counter, Configuration Changed set", 0, expect_rc=0,
+         expect_status_set=ST_CONFIG_CHANGED, save_as="c0_before", delay_post=NV_SAVE_WAIT_S,
+         note="Then wait until the device has stored the changes."),
+
+    # Two prompts, not one power cycle: in the tester run on V2.37 UAL010 failed only
+    # because the power was still on
+    _prompt("remove power", "Remove power from the device and leave it off."),
+    step("[UAL010] Cmd0 - silent without power", 0, expect_no_response=True, timeout=SILENCE_S,
+         note="An answer means that the device still has power."),
+    _prompt("restore power", "Restore power, wait until the device has booted (about 3 s) and press OK within "
+            "15 s: a BUOS without a speed signal reports that 30 s after power-up, and this must come later as "
+            "the new condition. " + BEFORE_CANCEL),
+    _after_reset("[UAL010] Cmd0 primary - Cold Start set"),
+    step("[UAL010] Cmd0 primary - Cold Start clear", 0, expect_rc=0, expect_status_clear=ST_COLD_START),
+    second("[UAL010] Cmd0 secondary - Cold Start set", 0, expect_rc=0, expect_status_set=ST_COLD_START,
+           note="Answering the primary master must not clear it."),
+    second("[UAL010] Cmd0 secondary - Cold Start clear", 0, expect_rc=0, expect_status_clear=ST_COLD_START),
+  ]
+
+  # ---- both masters confirm the Cmd48 data; a new condition must be reported to both.
+  # The BUOS needs no speed signal source for it: "no speed signal" (byte 0, 0x02) appears
+  # 30 s after the power-up above, so confirm before that and let the operator wait. ----
+  def confirm(uid, master, data, note=""):
+    return step(f"[{uid}] Cmd48 {master} - all bytes sent back", 48, master=master, data_from=data, expect_rc=0,
+                expect_payload=data, expect_status_clear=ST_MORE_STATUS,
+                note="Resets More Status Available for this master." + note)
+
+  too_late = " RC 14: a condition has just changed; run the scenario again."
+  S += [
+    step("[UAL048C] Cmd48 - status bytes", 48, check=_chk_cmd48, save_as="c48"),
+    confirm("UAL048C", "primary", "c48", too_late),
+    confirm("UAL048C", "secondary", "c48", too_late),
+
+    step("[UAL038A] Cmd0 primary - Configuration Changed and counter kept", 0, expect_rc=0,
+         expect_status_set=ST_CONFIG_CHANGED, expect_u16={"offset": CCC_OFFSET, "ref": "c0_before", "delta": 0}),
+    second("[UAL038A] Cmd0 secondary - Configuration Changed kept", 0, expect_rc=0,
+           expect_status_set=ST_CONFIG_CHANGED),
+    step("[UAL003D] Cmd7 - address 5 and signaling off kept", 7, expect_rc=0, expect_payload=b"\x05\x00",
+         expect_status_set=ST_LOOP_FIXED),
+    step("[UAL003D] Cmd0 short addr 5 - answered", 0, use_long=False, _addr=5, expect_rc=0),
+    write("UAL003D", 6, "orig7", "- original polling address"),
+
+    _prompt("change a condition", "Change a condition that Cmd48 reports. BUOS: disconnect the engine speed "
+            "signal, if there is one, and wait 35 s: the condition \"no speed signal\" then appears. "
+            "Cancel skips only these last tests."),
+    step("[UAL048C] Cmd0 primary - More Status Available set", 0, check=_chk_new_condition,
+         note="BUOS: byte 0 bit 0x02 = no speed signal, 30 s after power-up. If it was set before the prompt, "
+              "run the scenario again and press OK sooner after restoring the power."),
+    second("[UAL048C] Cmd0 secondary - More Status Available set", 0, check=_chk_new_condition),
+    step("[UAL048C] Cmd48 - status bytes with the new condition", 48, check=_all(_chk_cmd48, _chk_new_bit),
+         save_as="c48_new", note="The condition is one of the Cmd48 bits."),
+    step("[UAL048B] Cmd48 - 1 byte", 48, data_from=("c48_new", 0, 1), expect_rc=5, expect_payload=b"",
+         expect_status_set=ST_MORE_STATUS, note="RC 5, no data; More Status Available stays set."),
+    confirm("UAL048B", "primary", "c48_new"),
+    second("[UAL048B] Cmd0 secondary - More Status Available still set", 0, expect_rc=0,
+           expect_status_set=ST_MORE_STATUS),
+    confirm("UAL048B", "secondary", "c48_new"),
+
+    write("Restore", 6, "orig7", "- original polling address"),
+    step("[Restore] Cmd38 primary - clear Configuration Changed", 38, expect_rc=0),
+    second("[Restore] Cmd38 secondary - clear Configuration Changed", 38, expect_rc=0),
+    step("[Restore] Cmd0 short addr - final check", 0, use_long=False, expect_rc=0, delay_post=NV_SAVE_WAIT_S),
+  ]
+  return S
 
 
 SCENARIOS = {
@@ -727,11 +1179,11 @@ SCENARIOS = {
        "delay_pre": 0.5, "delay_post": 0.5,
        "note": "Secondary master (address bit 7 = 0). Slave must also respond."},
       {"label": "Cmd1 PV - secondary master", "cmd": 1, "data": b"",
-       "use_long": False, "master": "secondary",
+       "use_long": True,  "master": "secondary",
        "delay_pre": 0.3, "delay_post": 0.3,
-       "note": "Normal read via secondary master."},
+       "note": "Normal read via secondary master (long addr: only Cmd0 is answered on a short one)."},
       {"label": "Cmd3 Dynamic - secondary master", "cmd": 3, "data": b"",
-       "use_long": False, "master": "secondary",
+       "use_long": True,  "master": "secondary",
        "delay_pre": 0.3, "delay_post": 0.3,
        "note": "All vars via secondary master."},
     ]
@@ -757,7 +1209,7 @@ SCENARIOS = {
 
   "5 - Short/Long Address Interleave": {
     "description": (
-      "Alternates between short-addr and long-addr frames.\n"
+      "Alternates between short-addr (Cmd0) and long-addr frames.\n"
       "Some slaves mis-handle address mode switches mid-session.\n"
       "Diagnoses: slave confuses address mode, loses sync,\n"
       "           or fails to echo correct delimiter in response."
@@ -771,18 +1223,18 @@ SCENARIOS = {
        "use_long": True,  "master": "primary",
        "delay_pre": 0.4, "delay_post": 0.3,
        "note": "Long address frame. Response delimiter should be 0x86."},
-      {"label": "Cmd1 short addr", "cmd": 1, "data": b"",
+      {"label": "Cmd0 short addr #2", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.3, "delay_post": 0.3,
-       "note": "Back to short addr."},
+       "note": "Back to short addr (only Cmd0 is answered there)."},
       {"label": "Cmd1 long addr", "cmd": 1, "data": b"",
        "use_long": True,  "master": "primary",
        "delay_pre": 0.3, "delay_post": 0.3,
        "note": "Long addr again."},
-      {"label": "Cmd3 short addr", "cmd": 3, "data": b"",
+      {"label": "Cmd0 short addr #3", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.3, "delay_post": 0.3,
-       "note": "Short addr, all variables."},
+       "note": "Short addr after a long-addr read."},
       {"label": "Cmd3 long addr", "cmd": 3, "data": b"",
        "use_long": True,  "master": "primary",
        "delay_pre": 0.3, "delay_post": 0.3,
@@ -798,9 +1250,9 @@ SCENARIOS = {
       "Diagnoses: slave buffer overrun, missed frames,\n"
       "           wrong 'overrun error' bit in status byte."
     ),
-    "steps": [
+    "steps": [_discover()] + [
       {"label": f"Cmd1 rapid #{i+1}", "cmd": 1, "data": b"",
-       "use_long": False, "master": "primary",
+       "use_long": True,  "master": "primary",
        "delay_pre": 0.05, "delay_post": 0.0,
        "note": "Minimal inter-frame gap (50ms). Tests slave receiver reset speed."}
       for i in range(10)
@@ -811,27 +1263,28 @@ SCENARIOS = {
     "description": (
       "Sends 3 frames with corrupted checksums, then a valid Cmd0.\n"
       "Slave must:\n"
-      "  • Silently discard or NAK bad-CheckSum frames\n"
+      "  • Answer a bad-CheckSum frame with communication status 0x88\n"
+      "    (longitudinal parity error) and no data (DLL009/DLL012)\n"
       "  • Recover and respond to the valid frame\n"
-      "Diagnoses: slave locks up after bad frame, never recovers,\n"
-      "           or responds to bad-CheckSum frame (wrong behavior)."
+      "Diagnoses: slave drops the bad frame silently, answers it as if it were\n"
+      "           valid, or locks up after it. More cases: scenario 21."
     ),
     "steps": [
       {"label": "BAD CheckSum frame #1", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.5, "delay_post": 0.5,
-       "note": "Checksum XOR'd with 0xFF - slave must discard.",
-       "_corrupt_cs": True, "expect_no_response": True},
+       "note": "Checksum XOR'd with 0xFF - slave must report the communication error.",
+       "_corrupt_cs": True, "expect_comm_error": COMM_BAD_CHECK_BYTE},
       {"label": "BAD CheckSum frame #2", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.5, "delay_post": 0.5,
        "note": "Second bad-CS frame.",
-       "_corrupt_cs": True, "expect_no_response": True},
+       "_corrupt_cs": True, "expect_comm_error": COMM_BAD_CHECK_BYTE},
       {"label": "BAD CheckSum frame #3", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.5, "delay_post": 0.5,
        "note": "Third bad-CS frame.",
-       "_corrupt_cs": True, "expect_no_response": True},
+       "_corrupt_cs": True, "expect_comm_error": COMM_BAD_CHECK_BYTE},
       {"label": "VALID Cmd0 - recovery check", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.8, "delay_post": 0.5,
@@ -852,15 +1305,17 @@ SCENARIOS = {
       {"label": "Cmd0 - check HART revision", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.5, "delay_post": 0.5,
-       "note": "Check byte[3] of response payload: 5=HARTv5, 6=HARTv6, 7=HARTv7."},
+       "check": _chk_revision, "save_as": "c0",
+       "note": "Byte 4 of the response data (counted from 0): 5=HARTv5, 6=HARTv6, 7=HARTv7."},
       {"label": "Cmd0 long - cross-check", "cmd": 0, "data": b"",
        "use_long": True,  "master": "primary",
        "delay_pre": 0.5, "delay_post": 0.5,
+       "payload_slice": (4, 5), "expect_payload": ("c0", 4, 5),
        "note": "Long addr repeat - confirm same revision reported."},
       {"label": "Cmd48 - extended status", "cmd": 48, "data": b"",
-       "use_long": False, "master": "primary",
+       "use_long": True,  "master": "primary",
        "delay_pre": 0.4, "delay_post": 0.4,
-       "note": "HART 7 devices must implement Cmd48. HART 5 may return cmd-not-implemented (64)."},
+       "note": "HART 7 devices must implement Cmd48 (only HART 5 may answer RC 64)."},
     ]
   },
 
@@ -868,7 +1323,7 @@ SCENARIOS = {
     "description": (
       "Full realistic session combining both device patterns:\n"
       "Phase 1 (Rockwell): 20 preambles, primary master, long addr\n"
-      "Phase 2 (Emerson):  5 preambles, secondary master, short+long addr\n"
+      "Phase 2 (Emerson):  5 preambles, secondary master, short addr for Cmd0\n"
       "Phase 3: rapid polling as primary\n"
       "Comprehensive end-to-end compatibility check."
     ),
@@ -896,15 +1351,15 @@ SCENARIOS = {
        "note": "Rockwell phase: extended status."},
       # Phase 2: Emerson Trex
       {"label": "[Emerson] Cmd0 short (5 pre, secondary)", "cmd": 0, "data": b"",
-       "use_long": False, "master": "secondary",
+       "use_long": False, "preambles": 5, "master": "secondary",
        "delay_pre": 0.6, "delay_post": 0.4,
        "note": "Emerson Trex phase: secondary master, 5 preambles."},
       {"label": "[Emerson] Cmd13 Tag/Descriptor", "cmd": 13, "data": b"",
-       "use_long": False, "master": "secondary",
+       "use_long": True,  "preambles": 5, "master": "secondary",
        "delay_pre": 0.3, "delay_post": 0.3,
        "note": "Emerson reads tag/descriptor."},
       {"label": "[Emerson] Cmd14 PV Info", "cmd": 14, "data": b"",
-       "use_long": False, "master": "secondary",
+       "use_long": True,  "preambles": 5, "master": "secondary",
        "delay_pre": 0.3, "delay_post": 0.3,
        "note": "Emerson reads PV transducer info."},
       # Phase 3: rapid primary poll
@@ -939,21 +1394,21 @@ SCENARIOS = {
        "delay_pre": 0.5, "delay_post": 0.3,
        "note": "Baseline identification. Unique ID learned for long-addr steps."},
       {"label": "Cmd12 - read message", "cmd": 12, "data": b"",
-       "use_long": False, "master": "primary",
-       "delay_pre": 0.3, "delay_post": 0.3,
+       "use_long": True,  "master": "primary",
+       "delay_pre": 0.3, "delay_post": 0.3, "check": _chk_len(24),
        "note": "Read 32-char packed-ASCII message field. Must return 24 bytes payload."},
       {"label": "Cmd13 - tag/descriptor/date", "cmd": 13, "data": b"",
-       "use_long": False, "master": "primary",
-       "delay_pre": 0.3, "delay_post": 0.3,
+       "use_long": True,  "master": "primary",
+       "delay_pre": 0.3, "delay_post": 0.3, "check": _chk_len(21),
        "note": "Read tag (8 char), descriptor (16 char), date (3 bytes). Must return 21 bytes."},
       {"label": "Cmd14 - PV transducer info", "cmd": 14, "data": b"",
-       "use_long": False, "master": "primary",
-       "delay_pre": 0.3, "delay_post": 0.3,
-       "note": "PV units, upper/lower sensor limits, min span. Must return ≥14 bytes."},
-      {"label": "Cmd14 - long addr repeat", "cmd": 14, "data": b"",
        "use_long": True,  "master": "primary",
-       "delay_pre": 0.3, "delay_post": 0.3,
-       "note": "Same read via long addr – confirm consistent response."},
+       "delay_pre": 0.3, "delay_post": 0.3, "check": _chk_len(16), "save_as": "c14",
+       "note": "Transducer S/N, PV units, upper/lower sensor limits, min span. Must return 16 bytes."},
+      {"label": "Cmd14 - repeat", "cmd": 14, "data": b"",
+       "use_long": True,  "master": "primary",
+       "delay_pre": 0.3, "delay_post": 0.3, "expect_rc": 0, "expect_payload": "c14",
+       "note": "Same read again – the response must be the same."},
     ]
   },
 
@@ -974,20 +1429,20 @@ SCENARIOS = {
       _s("Cmd12 - read original message", 12, expect_rc=0, save_as="orig12"),
       _s("Cmd13 - read original tag/descriptor/date", 13, expect_rc=0, save_as="orig13"),
       _s("Cmd16 - read original final assembly number", 16, expect_rc=0, save_as="orig16"),
-      _s("Cmd17 - write message", 17, NV_MSG, expect_rc=0, expect_payload=NV_MSG,
+      _s("Cmd17 - write message", 17, data_from=W_MSG, expect_rc=0, expect_payload=W_MSG,
          note="Response must echo the 24 data bytes actually stored."),
-      _s("Cmd18 - write tag/descriptor/date", 18, NV_C18, expect_rc=0, expect_payload=NV_C18),
-      _s("Cmd19 - write final assembly number", 19, NV_FAN, expect_rc=0, expect_payload=NV_FAN),
-      _s("Cmd17 - 10 bytes only (expect RC 5)", 17, NV_MSG[:10], expect_rc=5),
-      _s("Cmd18 - 5 bytes only (expect RC 5)", 18, NV_C18[:5], expect_rc=5),
-      _s("Cmd19 - 2 bytes only (expect RC 5)", 19, NV_FAN[:2], expect_rc=5),
+      _s("Cmd18 - write tag/descriptor/date", 18, data_from=W_C18, expect_rc=0, expect_payload=W_C18),
+      _s("Cmd19 - write final assembly number", 19, data_from=W_FAN, expect_rc=0, expect_payload=W_FAN),
+      _s("Cmd17 - 10 bytes only (expect RC 5)", 17, data_from=_short(W_MSG, 10), expect_rc=5),
+      _s("Cmd18 - 5 bytes only (expect RC 5)", 18, data_from=_short(W_C18, 5), expect_rc=5),
+      _s("Cmd19 - 2 bytes only (expect RC 5)", 19, data_from=_short(W_FAN, 2), expect_rc=5),
       _s("Cmd0 - counter +3, Config Changed set", 0, expect_rc=0,
          expect_status_set=ST_CONFIG_CHANGED,
          expect_u16={"offset": CCC_OFFSET, "ref": "c0_before", "delta": 3},
          note="Only the 3 accepted writes count; RC 5 requests must not change the counter."),
-      _s("Cmd12 - read back message", 12, expect_rc=0, expect_payload=NV_MSG),
-      _s("Cmd13 - read back tag/descriptor/date", 13, expect_rc=0, expect_payload=NV_C18),
-      _s("Cmd16 - read back final assembly number", 16, expect_rc=0, expect_payload=NV_FAN),
+      _s("Cmd12 - read back message", 12, expect_rc=0, expect_payload=W_MSG),
+      _s("Cmd13 - read back tag/descriptor/date", 13, expect_rc=0, expect_payload=W_C18),
+      _s("Cmd16 - read back final assembly number", 16, expect_rc=0, expect_payload=W_FAN),
       _s("Cmd17 - restore message", 17, data_from="orig12", expect_rc=0, expect_payload="orig12"),
       _s("Cmd18 - restore tag/descriptor/date", 18, data_from="orig13", expect_rc=0, expect_payload="orig13"),
       _s("Cmd19 - restore final assembly number", 19, data_from="orig16", expect_rc=0,
@@ -1003,16 +1458,16 @@ SCENARIOS = {
       "HART 7.3.3: one Configuration Changed bit per master. A configuration\n"
       "write sets it for BOTH masters; Cmd38 clears it only for the master that\n"
       "sends it, and only if the (optional) counter matches (else RC 9).\n"
-      "Cmd0 does NOT clear it. The write here re-writes the current Cmd18\n"
-      "values, so the device configuration is unchanged.\n"
+      "Cmd0 does NOT clear it. Cmd18 writes a test tag, because only a real\n"
+      "change counts (UAL038A); the original is restored at the end.\n"
       "Diagnoses: single shared bit, Cmd38 clearing both masters,\n"
       "           counter check missing, bit cleared by other commands."
     ),
     "steps": [
       _discover(),
       _s("Cmd13 - read tag/descriptor/date", 13, expect_rc=0, save_as="orig13"),
-      _s("Cmd18 - re-write the same values", 18, data_from="orig13", expect_rc=0,
-         expect_payload="orig13", note="Any accepted write is a configuration change."),
+      _s("Cmd18 - write test tag/descriptor/date", 18, data_from=W_C18, expect_rc=0,
+         expect_payload=W_C18, note="Differs from the stored values: a configuration change."),
       _s("Cmd0 primary - Config Changed set", 0, expect_rc=0,
          expect_status_set=ST_CONFIG_CHANGED, save_as="c0_a"),
       _s("Cmd0 primary again - still set (Cmd0 must not clear it)", 0, expect_rc=0,
@@ -1038,7 +1493,12 @@ SCENARIOS = {
       _s("Cmd38 secondary - no counter (HART 6 style)", 38, master="secondary", expect_rc=0,
          expect_status_clear=ST_CONFIG_CHANGED),
       _s("Cmd0 secondary - Config Changed clear", 0, master="secondary", expect_rc=0,
-         expect_status_clear=ST_CONFIG_CHANGED, delay_post=NV_SAVE_WAIT_S),
+         expect_status_clear=ST_CONFIG_CHANGED),
+      _s("Cmd18 - restore tag/descriptor/date", 18, data_from="orig13", expect_rc=0,
+         expect_payload="orig13"),
+      _s("Cmd38 primary - clear Config Changed", 38, expect_rc=0),
+      _s("Cmd38 secondary - clear Config Changed", 38, master="secondary", expect_rc=0,
+         delay_post=NV_SAVE_WAIT_S),
     ]
   },
 
@@ -1056,26 +1516,28 @@ SCENARIOS = {
       {"label": "Cmd0 - check HART revision", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary",
        "delay_pre": 0.5, "delay_post": 0.3,
-       "note": "Byte[3] of payload: 7 = HART7 required for Cmd9. 5/6 = expect RC=64 on Cmd9."},
+       "note": "Byte 4 of the response data = HART revision. 7: Cmd9 is required; "
+               "a HART 5/6 device may fail below with RC 64."},
       # Cmd9: request 4 device variable codes (0=PV,1=SV,2=TV,3=QV)
       {"label": "Cmd9 - device vars with status (PV/SV/TV/QV)", "cmd": 9,
        "data": bytes([0x00, 0x01, 0x02, 0x03]),
-       "use_long": False, "master": "primary",
+       "use_long": True,  "master": "primary",
        "delay_pre": 0.4, "delay_post": 0.3,
-       "note": "HART7 Cmd9: request variable codes 0,1,2,3. Each var returns 8 bytes + status."},
+       "expect_rc": CMD9_RC, "check": _all(_chk_cmd9([0, 1, 2, 3]), _chk_cmd9_status),
+       "note": "HART7 Cmd9: request variable codes 0,1,2,3. Each var returns 8 bytes, the last one is its status."},
       {"label": "Cmd9 - just PV (code 0)", "cmd": 9,
-       "data": bytes([0x00, 0xFF, 0xFF, 0xFF]),
-       "use_long": False, "master": "primary",
-       "delay_pre": 0.4, "delay_post": 0.3,
-       "note": "Cmd9 with only PV requested (0xFF = not used). Minimal variable read."},
+       "data": bytes([0x00]),
+       "use_long": True,  "master": "primary",
+       "delay_pre": 0.4, "delay_post": 0.3, "expect_rc": CMD9_RC, "check": _chk_cmd9([0]),
+       "note": "Cmd9 with only PV requested. Minimal variable read."},
       {"label": "Cmd33 - read device variables", "cmd": 33,
        "data": bytes([0x00]),  # slot 0
-       "use_long": False, "master": "primary",
-       "delay_pre": 0.4, "delay_post": 0.3,
+       "use_long": True,  "master": "primary",
+       "delay_pre": 0.4, "delay_post": 0.3, "check": _cp_slots([0]),
        "note": "Cmd33: HART 5/6/7 compatible device variable read."},
       {"label": "Cmd3 - all dynamic vars (baseline)", "cmd": 3, "data": b"",
-       "use_long": False, "master": "primary",
-       "delay_pre": 0.3, "delay_post": 0.3,
+       "use_long": True,  "master": "primary",
+       "delay_pre": 0.3, "delay_post": 0.3, "check": _chk_len(9, 14, 19, 24),
        "note": "Cmd3 as baseline - compare values against Cmd9/33 results."},
     ]
   },
@@ -1154,16 +1616,16 @@ SCENARIOS = {
 
   "17 - Universal Command Conformance (UAL 3.1-3.17)": {
     "description": (
-      "HART universal command conformance tests, sections 3.1-3.17:\n"
-      "UAL000 all commands supported | UAL001 Cmd1/2/3 | UAL003 Cmd6/7 | UAL004 Cmd11\n"
-      "UAL005 Cmd12/17 | UAL006 Cmd13/18 | UAL007 Cmd14/15 | UAL008 Cmd16/19\n"
-      "UAL009 write protect | UAL010 cold start | UAL011 Cmd9 | UAL012 Cmd8\n"
-      "UAL013 Cmd20/22 | UAL014 Cmd0 | UAL015 Cmd21 | UAL038 Cmd38 | UAL048 Cmd48\n"
-      "Checked: UAL000 RC!=64, UAL009 RC vs write-protect, Cmd0/11/21 length+identity,\n"
-      "Cmd9 layout, Cmd8 codes, Cmd15 vs Cmd1 units, Cmd38 counter (Cmd6 counter = warning).\n"
-      "WRITES to device, then restores the original tag, descriptor, date, message,\n"
-      "assembly no., long tag and polling addr (saved in setup). Power-cycle DUT\n"
-      "before the run for UAL010. Poll addr in UI must be the device's current addr."
+      "What the HART Test System checks for the universal commands (UAL000-UAL048A):\n"
+      "• every command implemented; values agree between Cmd1/2/3/9/14/15\n"
+      "• writes: echo, read back, counter, missing byte (RC 5), extra byte (accepted)\n"
+      "• Cmd6: polling addresses 0, 1, 15, 16, 62, 63; invalid address and mode\n"
+      "• Cmd11/21: same identity as Cmd0, silence for a wrong tag\n"
+      "• Cmd0: every field valid - fails if the Device ID is 0 (no serial number)\n"
+      "• Cmd9 time stamp, ten equal Cmd48 responses, Cmd38 per master\n"
+      "• write-protected device: every write must return RC 7 (UAL009)\n"
+      "WRITES to the device; polling address, tag, descriptor, date, message, assembly\n"
+      "no. and long tag are restored. Poll addr in the GUI must be the device's own."
     ),
     "steps": _ual_steps()
   },
@@ -1189,10 +1651,10 @@ SCENARIOS = {
       _s("Cmd16 - read original final assembly number", 16, expect_rc=0, save_as="orig16"),
       _s("Cmd20 - read original long tag", 20, expect_rc=0, save_as="orig20"),
       _s("Cmd0 - counter before", 0, expect_rc=0, save_as="c0_before"),
-      _s("Cmd17 - write message", 17, NV_MSG, expect_rc=0, expect_payload=NV_MSG),
-      _s("Cmd18 - write tag/descriptor/date", 18, NV_C18, expect_rc=0, expect_payload=NV_C18),
-      _s("Cmd19 - write final assembly number", 19, NV_FAN, expect_rc=0, expect_payload=NV_FAN),
-      _s("Cmd22 - write long tag", 22, NV_LONG_TAG, expect_rc=0, expect_payload=NV_LONG_TAG),
+      _s("Cmd17 - write message", 17, data_from=W_MSG, expect_rc=0, expect_payload=W_MSG),
+      _s("Cmd18 - write tag/descriptor/date", 18, data_from=W_C18, expect_rc=0, expect_payload=W_C18),
+      _s("Cmd19 - write final assembly number", 19, data_from=W_FAN, expect_rc=0, expect_payload=W_FAN),
+      _s("Cmd22 - write long tag", 22, data_from=W_LONG_TAG, expect_rc=0, expect_payload=W_LONG_TAG),
       _s("Cmd0 - counter +4, Config Changed set", 0, expect_rc=0,
          expect_status_set=ST_CONFIG_CHANGED, save_as="c0_written",
          expect_u16={"offset": CCC_OFFSET, "ref": "c0_before", "delta": 4}),
@@ -1202,7 +1664,7 @@ SCENARIOS = {
       _s("Cmd0 secondary - Config Changed still set", 0, master="secondary", expect_rc=0,
          expect_status_set=ST_CONFIG_CHANGED, delay_post=NV_SAVE_WAIT_S,
          note="Then wait for the EEPROM save to finish."),
-      _cycle_power(),
+      _cycle_power(BEFORE_CANCEL),
       _after_reset("Cmd0 primary after power-up - counter, Config Changed clear",
                    expect_status_clear=ST_CONFIG_CHANGED,
                    expect_u16={"offset": CCC_OFFSET, "ref": "c0_written", "delta": 0},
@@ -1210,10 +1672,10 @@ SCENARIOS = {
       _after_reset("Cmd0 secondary after power-up - Config Changed still set", master="secondary",
                    expect_status_set=ST_CONFIG_CHANGED,
                    expect_u16={"offset": CCC_OFFSET, "ref": "c0_written", "delta": 0}),
-      _s("Cmd12 - message persisted", 12, expect_rc=0, expect_payload=NV_MSG),
-      _s("Cmd13 - tag/descriptor/date persisted", 13, expect_rc=0, expect_payload=NV_C18),
-      _s("Cmd16 - final assembly number persisted", 16, expect_rc=0, expect_payload=NV_FAN),
-      _s("Cmd20 - long tag persisted", 20, expect_rc=0, expect_payload=NV_LONG_TAG),
+      _s("Cmd12 - message persisted", 12, expect_rc=0, expect_payload=W_MSG),
+      _s("Cmd13 - tag/descriptor/date persisted", 13, expect_rc=0, expect_payload=W_C18),
+      _s("Cmd16 - final assembly number persisted", 16, expect_rc=0, expect_payload=W_FAN),
+      _s("Cmd20 - long tag persisted", 20, expect_rc=0, expect_payload=W_LONG_TAG),
       _s("Cmd17 - restore message", 17, data_from="orig12", expect_rc=0, expect_payload="orig12"),
       _s("Cmd18 - restore tag/descriptor/date", 18, data_from="orig13", expect_rc=0, expect_payload="orig13"),
       _s("Cmd19 - restore final assembly number", 19, data_from="orig16", expect_rc=0, expect_payload="orig16"),
@@ -1238,14 +1700,15 @@ SCENARIOS = {
     "steps": [
       _discover("Device must be at the polling address set in the GUI (not 5)."),
       _s("Cmd7 - read original loop configuration", 7, expect_rc=0, save_as="orig7"),
-      _s("Cmd6 - polling address 5", 6, b"\x05\x01", expect_rc=0, expect_payload=b"\x05\x01"),
+      _s("Cmd6 - polling address 5", 6, data_from=_if_known("orig7", b"\x05\x01"), expect_rc=0,
+         expect_payload=b"\x05\x01"),
       {"label": "Cmd0 short addr 5 - answers", "cmd": 0, "data": b"", "use_long": False,
        "master": "primary", "_addr": 5, "delay_pre": 0.3, "delay_post": 0.3,
        "expect_rc": 0},
       {"label": "Cmd0 short configured addr - silent", "cmd": 0, "data": b"", "use_long": False,
        "master": "primary", "delay_pre": 0.3, "delay_post": NV_SAVE_WAIT_S,
        "expect_no_response": True},
-      _cycle_power(),
+      _cycle_power(BEFORE_CANCEL),
       {"label": "Cmd0 short addr 5 after power-up - answers, Cold Start", "cmd": 0, "data": b"",
        "use_long": False, "master": "primary", "_addr": 5,
        "delay_pre": 0.3, "delay_post": 0.3, "expect_rc": 0,
@@ -1278,19 +1741,72 @@ SCENARIOS = {
     ),
     "steps": _cp_steps()
   },
+
+  "21 - Data Link Layer (DLL002/003/004/009/012/035)": {
+    "description": (
+      "Data link layer checks of the HART Test System (KIT-192):\n"
+      "• DLL002: all 64 delimiters without expansion bytes; only requests (STX)\n"
+      "  are answered, with any physical layer type\n"
+      "• DLL003: a request hidden in a frame with 1-3 expansion bytes: silence\n"
+      "• DLL004: only Cmd0 is answered on the short address\n"
+      "• DLL009/012: bad check byte: status 0x88, not executed, silence on broadcast\n"
+      "• DLL035: 5, 10 and 18 response preambles (Cmd59) really arrive\n"
+      "Not covered: parity / framing errors inside a frame (DLL010/011), burst mode,\n"
+      "requests to the long address of another device. Reply times: tab Timing / Stats.\n"
+      "Sends unusual frames: only this device on the loop. Restores the preambles."
+    ),
+    "steps": _dll_steps()
+  },
+
+  "22 - Tester Regressions (UAL003/011/038/048, CAL033/044)": {
+    "description": (
+      "The requests with which the HART Test System found faults in V2.32-V2.36:\n"
+      "• UAL003C/E: Cmd6 shows Loop Current Fixed in the same reply\n"
+      "• UAL011A: Cmd9 with 1-9 codes; RC 30 only from a device that serves 4-7\n"
+      "• UAL038A: writing the stored value again is no configuration change\n"
+      "• UAL038C: a write sets Configuration Changed for both masters at once\n"
+      "• UAL038B: Cmd38 with 1 byte (RC 5) or a wrong counter (RC 9), without data\n"
+      "• UAL048B: Cmd48 with 1 byte (RC 5); all bytes back: More Status Available clear\n"
+      "• CAL033: Cmd33 codes 251, 255 (RC 2)   • CAL044: Cmd44 foreign units (RC 2)\n"
+      "Turns loop current signaling off for a moment: only this device on the loop.\n"
+      "Restores the polling address, the loop current mode and the message."
+    ),
+    "steps": _reg_steps()
+  },
+
+  "23 - Power Cycle and Cmd48 Condition Change (manual)": {
+    "manual_only": True,
+    "description": (
+      "The tests of the HART Test System that need an operator:\n"
+      "• UAL003D: polling address 5 and the loop current mode survive a power cycle\n"
+      "• UAL010: silent without power (an answer: the power was not removed), then\n"
+      "  Cold Start set in the first response to each master\n"
+      "• UAL038A: Configuration Changed and its counter survive a power cycle\n"
+      "• UAL048B/C: a new condition sets More Status Available for both masters;\n"
+      "  each master resets its own by sending the Cmd48 data back\n"
+      "Condition on the BUOS: no engine speed signal for 30 s, no signal source needed.\n"
+      "Restores the polling address and the loop current mode, also after Cancel."
+    ),
+    "steps": _power_steps()
+  },
 }
 
 
 # Teardown of the scenarios that write to the device: from this step on, every
 # step is marked "restore" and still runs after ABORT or an operator Cancel
 # (ScenarioRunner then skips only the remaining test steps), so the device is
-# not left with test values such as polling address 5.
+# not left with test values such as polling address 5. One lost frame must not
+# do that either: a restore request is repeated until it is answered.
 RESTORE_FROM = {
   "11": "Cmd17 - restore message",
+  "12": "Cmd18 - restore tag/descriptor/date",
   "17": "[Restore] Cmd6 - original polling address",
   "18": "Cmd17 - restore message",
   "19": "Cmd6 - restore original loop configuration",
   "20": "[Restore] Cmd49 - original transducer S/N",
+  "21": "[Restore] Cmd59 - original response preambles",
+  "22": "[Restore] Cmd6 - original polling address",
+  "23": "[Restore] Cmd6 - original polling address",
 }
 for _name, _sc in SCENARIOS.items():
   _first = RESTORE_FROM.get(_name.split(" - ")[0])
@@ -1298,4 +1814,6 @@ for _name, _sc in SCENARIOS.items():
     _steps = _sc["steps"]
     _i = next(k for k, st in enumerate(_steps) if st["label"] == _first)
     for _st in _steps[_i:]:
-      _st["restore"] = True
+      _st.update(restore=True, retries=2)
+    if _sc.get("manual_only"):             # after Cancel the power may still be off
+      _steps[_i]["retries"] = 20

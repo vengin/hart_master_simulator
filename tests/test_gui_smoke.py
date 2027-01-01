@@ -1,6 +1,7 @@
 """Off-screen smoke test of the GUI scenario path: the main window runs real
 scenarios on its QThread runner against FakeSlave, and the result table must
 show the runner's verdict for every step."""
+import json
 import os
 import re
 import sys
@@ -17,7 +18,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 import hart_master_simulator as sim  # noqa: E402
 from lib.scenarios import SCENARIOS  # noqa: E402
-from fake_slave import FakeSlave, UNIQUE_ADDR, make_gated  # noqa: E402
+from fake_slave import FakeSlave, UNIQUE_ADDR, VirtualClock, make_gated  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -27,16 +28,11 @@ def app():
 
 @pytest.fixture
 def window(app, monkeypatch, tmp_path):
-  monkeypatch.setattr(sim.time, "sleep", lambda s: None)
+  monkeypatch.setattr(sim, "time", VirtualClock())
   monkeypatch.setattr(sim.ScenarioRunner, "_sleep", lambda self, s: None, raising=False)
   monkeypatch.setattr(sim.HartMasterSim, "SETTINGS_PATH", str(tmp_path / "settings.json"))
   monkeypatch.setattr(sim, "frame_tx_time_s", lambda frame: 0.0)
-  monkeypatch.setattr(sim.ScenarioRunner, "RESPONSE_TIMEOUT_S", 0.005)
   w = sim.HartMasterSim()
-  # Scenario steps use the GUI timeout: keep silent steps fast in the tests
-  w._spin_timeout.setDecimals(3)
-  w._spin_timeout.setMinimum(0.005)
-  w._spin_timeout.setValue(0.005)
   yield w
   w._worker._port = None
   w._worker.stop()
@@ -170,6 +166,12 @@ def test_gui_checked_scenarios_are_remembered(app, window):
   finally:
     w2._worker.stop()
     w2.close()
+
+
+def test_settings_file_of_the_repository_names_existing_scenarios():
+  # a renamed scenario would silently lose its tick
+  with open(sim.HartMasterSim.SETTINGS_PATH, encoding="utf-8") as f:
+    assert set(json.load(f)["checked_scenarios"]) <= set(SCENARIOS)
 
 
 # --------------------------------------------------------------- review fixes
@@ -423,7 +425,7 @@ def test_cmd6_button_asks_for_address_and_loop_mode(app, window, monkeypatch):
 
 
 def test_successful_cmd6_reply_updates_poll_address(app, window):
-  raw = FakeSlave()._handle(sim.build_short_frame(0, 6, bytes([5, 1])))
+  raw = FakeSlave()._handle(sim.build_long_frame(UNIQUE_ADDR, 6, bytes([5, 1])))
   p = sim.parse_response(raw)
   p.update(_command=6, _label="Cmd6", _latency_ms=10.0,
            _decoded=sim.decode_response(6, p["payload"]))
@@ -467,6 +469,13 @@ def test_saved_frame_headers_follow_timestamps_checkbox_and_parse(app, window, t
   scns = res[0] if isinstance(res, tuple) else res
   steps = scns[0]["steps"]
   assert len(steps) == len(SCENARIOS[name]["steps"]) and all(st["tx"] for st in steps)
+
+
+def test_annotation_of_a_frame_with_expansion_bytes(window):
+  frame = sim.build_long_frame(bytes(5), 0, b"\x01", 2, expansion=b"\xaa\xbb")
+  _, names = window._get_aligned_annotations(frame, "TX")
+  assert names.split() == ["PRE", "PRE", "DLM", "A0", "A1", "A2", "A3", "A4", "E0", "E1",
+                           "CMD", "CNT", "D0", "CS"]
 
 
 def test_frame_log_is_bounded_by_qt_block_limit(app, window):

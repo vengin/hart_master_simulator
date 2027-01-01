@@ -9,12 +9,11 @@
 Run:  python -m pytest -q tests
 """
 import os
+import struct
 import sys
 import time
 
 import pytest
-
-_REAL_SLEEP = time.sleep          # the offline tests patch time.sleep away
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -22,8 +21,10 @@ sys.path.insert(0, HERE)
 
 import hart_master_simulator as sim  # noqa: E402
 from lib.hart_codec import encode_packed_ascii, decode_packed_ascii  # noqa: E402
+from lib import scenarios as scn  # noqa: E402
 from lib.scenarios import SCENARIOS  # noqa: E402
-from fake_slave import FakeSlave, UNIQUE_ADDR  # noqa: E402
+from fake_slave import (NO_SPEED_SIGNAL, PRIMARY, SECONDARY, FakeSlave, UNIQUE_ADDR,  # noqa: E402
+                        VirtualClock)
 
 _REAL_TX_TIME = sim.frame_tx_time_s
 
@@ -35,10 +36,9 @@ _REAL_RUNNER_SLEEP = sim.ScenarioRunner.__dict__.get("_sleep")
 
 @pytest.fixture(autouse=True)
 def no_delays(monkeypatch):
-  monkeypatch.setattr(sim.time, "sleep", lambda s: None)
+  monkeypatch.setattr(sim, "time", VirtualClock())
   monkeypatch.setattr(sim.ScenarioRunner, "_sleep", lambda self, s: None, raising=False)
   monkeypatch.setattr(sim, "frame_tx_time_s", lambda frame: 0.0)
-  monkeypatch.setattr(sim.ScenarioRunner, "RESPONSE_TIMEOUT_S", 0.005)
 
 
 def scenario(prefix):
@@ -47,21 +47,40 @@ def scenario(prefix):
   return names[0]
 
 
-def run_scenario(name, slave, poll_addr=0, on_manual=None):
-  """Run a scenario synchronously; returns (ok, fail, [(idx, label, ok, reason)])."""
+def operator(slave, text):
+  """Does what the prompt of a manual step asks for."""
+  if text.startswith("Remove power from the device for at least"):
+    slave.reset(power_cycle=True)
+  elif text.startswith("Remove power"):
+    slave.power_off()
+  elif text.startswith("Restore power"):
+    slave.power_on()
+  elif text.startswith("Change a condition"):
+    slave.cond |= NO_SPEED_SIGNAL
+  else:
+    raise AssertionError("unknown prompt: " + text)
+
+
+def run_scenario(name, slave, poll_addr=0, on_manual=operator):
+  """Run a scenario synchronously; returns (ok, fail, [(idx, label, ok, reason)]).
+  on_manual(slave, prompt text) stands in for the operator."""
   steps = SCENARIOS[name]["steps"]
   runner = sim.ScenarioRunner(port=slave, steps=list(steps), unique_id=None, poll_addr=poll_addr)
-  results, done = [], []
+  results, done, errors = [], [], []
   runner.step_result.connect(lambda i, ok, r: results.append((i, steps[i]["label"], ok, r)))
   runner.step_error.connect(lambda i, lbl, msg: results.append((i, lbl, False, "IO error: " + msg)))
   runner.scenario_done.connect(lambda ok, fail: done.append((ok, fail)))
 
   def manual(idx, text):
-    if on_manual:
-      on_manual(slave)
-    runner.confirm_manual(True)
+    try:
+      on_manual(slave, text)
+    except Exception as ex:                # raised in a Qt slot it would end the whole test run
+      errors.append(ex)
+    runner.confirm_manual(not errors)
   runner.manual_prompt.connect(manual)
   runner.run()
+  if errors:
+    raise errors[0]
   assert done, "scenario_done not emitted"
   return done[0][0], done[0][1], results
 
@@ -88,6 +107,17 @@ def test_long_frame_uses_6_lsbs_and_never_sets_burst_bit():
   assert f[6] == 0x27                           # 0xE7 & 0x3F, secondary, burst bit 0
   f = sim.build_long_frame(bytes([0x27, 0x8B, 1, 2, 3]), 0, b"", 5, "primary")
   assert f[6] == 0xA7
+
+
+def test_frame_builders_delimiter_and_expansion_bytes():
+  uid = bytes([0x27, 0x8B, 1, 2, 3])
+  f = sim.build_long_frame(uid, 0, b"\x01", 5, "primary", delimiter=0x86, expansion=b"\xaa\xbb")
+  body = bytes.fromhex("c6 a7 8b 01 02 03 aa bb 00 01 01")     # bits 6-5 = 2 expansion bytes
+  assert f == b"\xff" * 5 + body + bytes([sim.calc_checksum(body)])
+  f = sim.build_short_frame(5, 0, b"", 5, "secondary", delimiter=0x0A)
+  assert f[5:-1] == bytes.fromhex("0a 05 00 00")
+  with pytest.raises(ValueError):
+    sim.build_short_frame(0, 0, expansion=bytes(4))              # the count has only 2 bits
 
 
 def test_decode_cmd0_hart7_fields_and_long_address():
@@ -146,9 +176,20 @@ def test_eval_rc_and_status_checks():
   raw, p = _resp(rc=5, st=0x40)
   assert not ev({"cmd": 0, "expect_rc": 0}, raw, p)[0]
   assert ev({"cmd": 0, "expect_rc": [0, 5]}, raw, p)[0]
+  raw, p = _resp(st=0x40)
   assert ev({"cmd": 0, "expect_status_set": 0x40}, raw, p)[0]
   assert not ev({"cmd": 0, "expect_status_set": 0x20}, raw, p)[0]
   assert not ev({"cmd": 0, "expect_status_clear": 0x40}, raw, p)[0]
+
+
+def test_eval_response_code_must_be_0_unless_the_step_says_otherwise():
+  step = {"cmd": 1, "use_long": False}
+  data = b"\x26" + bytes(4)
+  assert ev(step, *_resp(cmd=1, data=data))[0]
+  ok, reason = ev(step, *_resp(cmd=1, rc=64))
+  assert not ok and reason.startswith("RC 64")
+  assert ev(dict(step, expect_rc=64), *_resp(cmd=1, rc=64))[0]
+  assert ev(dict(step, reject_rc=[64]), *_resp(cmd=1, rc=8, data=data))[0]
 
 
 def test_eval_rejects_bad_checksum_wrong_cmd_and_wrong_master():
@@ -176,6 +217,90 @@ def test_eval_payload_and_u16_refs():
   assert ev({"cmd": 0, "expect_payload": ("before", 0, 14), "payload_slice": [0, 14]}, raw, p, saved)[0]
   ok, reason = ev({"cmd": 0, "expect_payload": "missing"}, raw, p)
   assert not ok and "missing" in reason
+
+
+def test_eval_expect_comm_error():
+  step = {"cmd": 0, "expect_comm_error": 0x88}
+  raw, p = _resp(rc=0x88)
+  assert ev(step, raw, p)[0]
+  assert not ev({"cmd": 0}, raw, p)[0]                    # without the key: still a failure
+  raw, p = _resp(rc=0x90)
+  ok, reason = ev(step, raw, p)
+  assert not ok and "0x90" in reason and "0x88" in reason
+  raw, p = _resp(rc=0x88, data=b"\x01")                   # an error reply carries no data
+  assert not ev(step, raw, p)[0]
+  raw, p = _resp(rc=0)
+  assert not ev(step, raw, p)[0]
+  ok, reason = ev(step, b"", None)                        # the device must answer
+  assert not ok and "0x88" in reason
+  raw, p = _resp(rc=0x88, st=0x20)
+  assert not ev(dict(step, expect_status_clear=0x20), raw, p)[0]   # status is checked too
+
+
+def test_eval_expect_preambles():
+  raw, p = _resp()                                        # 5 preambles
+  assert ev({"cmd": 0, "expect_preambles": 5}, raw, p)[0]
+  short = raw[2:]
+  ok, reason = ev({"cmd": 0, "expect_preambles": 5}, short, sim.parse_response(short))
+  assert not ok and "3 preambles" in reason and "5" in reason
+
+
+def test_ref_may_be_a_callable_and_missing_values_are_named():
+  raw, p = _resp(data=b"\x01\x02")
+  saved = {"a": b"\x01\x01"}
+  plus_one = lambda s: s["a"][:1] + bytes([s["a"][1] + 1])
+  assert ev({"cmd": 0, "expect_payload": plus_one}, raw, p, saved)[0]
+  for ref in ("nope", ("nope", 0, 1), lambda s: s["nope"]):
+    ok, reason = ev({"cmd": 0, "expect_payload": ref}, raw, p, saved)
+    assert not ok and "'nope'" in reason, reason
+
+
+def test_empty_data_is_shown_as_none_in_the_reason():
+  raw, p = _resp(rc=9, data=b"\x01\x23")
+  ok, reason = ev({"cmd": 0, "expect_rc": 9, "expect_payload": b""}, raw, p)
+  assert not ok and "01 23" in reason and "(none)" in reason
+
+
+def _run_steps(steps, slave, **kw):
+  """Run a plain step list; returns (runner, [(ok, reason)], [request frames])."""
+  runner = sim.ScenarioRunner(port=slave, steps=steps, unique_id=None, poll_addr=0, **kw)
+  results, sent = [], []
+  runner.step_result.connect(lambda i, ok, r: results.append((ok, r)))
+  runner.step_done.connect(lambda i, lbl, tx, rx, lat: sent.append(tx))
+  runner.run()
+  return runner, results, sent
+
+
+def test_runner_saves_status_and_names_missing_request_data():
+  slave = FakeSlave()
+  runner, results, sent = _run_steps([
+    {"label": "c0", "cmd": 0, "expect_rc": 0, "save_as": "c0", "save_status_as": "st"},
+    {"label": "c1", "cmd": 1, "use_long": True, "data_from": lambda s: s["c0"][14:16]},
+    {"label": "c1", "cmd": 1, "use_long": True, "data_from": ("gone", 0, 1)},
+    {"label": "c1", "cmd": 1, "use_long": True, "data_u16": {"ref": "gone"}},
+  ], slave)
+  assert runner._saved["st"] == bytes([0, 0x20])                    # RC 0, Cold Start
+  assert sent[1].lstrip(b"\xff")[7:9] == b"\x02\x00" and len(sent) == 2
+  assert [r for ok, r in results[2:]] == ["no saved value 'gone' to send (the earlier read failed)"] * 2
+
+
+def test_runner_step_timeout_can_only_shorten(monkeypatch):
+  used = []
+  monkeypatch.setattr(sim, "hart_exchange",
+                      lambda port, frame, timeout, **events: used.append(timeout) or (b"", 0.0, b""))
+  steps = [{"label": "a", "cmd": 0}, {"label": "b", "cmd": 0, "timeout": 0.6},
+           {"label": "c", "cmd": 0, "timeout": 9.0}]
+  _run_steps(steps, FakeSlave(), timeout=2.0)
+  assert used == [2.0, 0.6, 2.0]
+
+
+def test_runner_sends_delimiter_and_expansion_bytes():
+  _r, _res, sent = _run_steps([
+    {"label": "c0", "cmd": 0},
+    {"label": "ack", "cmd": 0, "use_long": True, "delimiter": 0x86, "expansion": b"\x00",
+     "data": bytes(2), "expect_no_response": True},
+  ], FakeSlave())
+  assert sent[1].lstrip(b"\xff")[:1] == b"\xa6"
 
 
 def test_extract_reply_strips_echo_of_request():
@@ -217,26 +342,150 @@ def test_eval_expect_no_response():
 
 
 # ---------------------------------------------------------------------------
+# The device model itself: the exchanges of the HART Test System logs
+# (BUOS HART Compliance Summary V2.35-V2.37)
+# ---------------------------------------------------------------------------
+
+class Talker:
+  """Sends single frames to a FakeSlave; answers = (RC, device status, data) or None."""
+  def __init__(self, slave):
+    self.slave = slave
+
+  def frame(self, raw):
+    self.slave.write(raw)
+    p = sim.parse_response(self.slave.read(999))
+    if p is None:
+      return None
+    assert p["cs_ok"] and p["is_ack"], p
+    self.preambles = p["preamble_count"]
+    return p["st1"], p["st2"], p["payload"]
+
+  def ask(self, cmd, data=b"", master="primary", **kw):
+    return self.frame(sim.build_long_frame(self.slave.unique_addr, cmd, data, 5, master, **kw))
+
+
+def _bad_check(frame):
+  return frame[:-1] + bytes([frame[-1] ^ 0xFF])
+
+
+def test_fake_slave_status_follows_the_command_in_the_same_reply():
+  t = Talker(FakeSlave())
+  assert t.ask(0)[1] == 0x20                                   # Cold Start, once per master
+  assert t.ask(0)[1] == 0 and t.ask(0, master="secondary")[1] == 0x20
+  assert t.ask(6, b"\x00\x00") == (0, 0x48, b"\x00\x00")        # UAL003C: Loop Current Fixed
+  assert t.ask(6, b"\x01\x01") == (0, 0x40, b"\x01\x01")
+  assert t.ask(6, b"\x01") == (0, 0x48, b"\x01\x00")            # UAL003E: 1-byte masters
+  assert t.ask(6, b"\x00") == (0, 0x40, b"\x00\x01")
+  assert [t.ask(6, d)[0] for d in (b"", b"\x40", b"\x00\x02", b"\x00\x01\xaa")] == [5, 2, 12, 0]
+
+
+def test_fake_slave_configuration_counter_and_cmd38():
+  slave = FakeSlave()
+  t = Talker(slave)
+  t.ask(0), t.ask(0, master="secondary")
+  same = {6: bytes([0, 1]), 17: slave.ram["msg"], 19: slave.ram["fan"], 22: slave.ram["long_tag"],
+          18: slave.ram["tag"] + slave.ram["desc"] + slave.ram["date"], 49: slave.ram["tsn"],
+          59: bytes([slave.ram["pre"]])}
+  for cmd, data in same.items():                               # UAL038A: no change, no count
+    assert t.ask(cmd, data) == (0, 0, data), cmd
+  assert slave.ram["ccc"] == 0
+  assert t.ask(17, bytes(24)) == (0, 0x40, bytes(24))          # UAL038C: flag in the same reply
+  assert slave.ram["ccc"] == 1
+  assert t.ask(38, b"\x01") == (5, 0x40, b"")                  # UAL038B: errors carry no data
+  assert t.ask(38, b"\x00\x02") == (9, 0x40, b"")
+  assert t.ask(38, b"\x00\x01") == (0, 0, b"\x00\x01")
+  assert t.ask(0, master="secondary")[1] == 0x40               # the other master's flag stays
+
+
+def test_fake_slave_cmd9_and_cmd33_slots():
+  t = Talker(FakeSlave())
+  rc, _st, data = t.ask(9, bytes(9))                           # UAL011A: 9 codes, 8 slots, RC 0
+  assert rc == 0 and len(data) == 1 + 8 * 8 + 4
+  assert t.ask(9, b"\x00\xff")[0::2] == (2, b"") and t.ask(9)[0::2] == (5, b"")
+  a, b = t.ask(9, b"\x00")[2][-4:], t.ask(9, b"\x00")[2][-4:]
+  assert a != b                                                # UAL011C: the time stamp runs
+  assert t.ask(33, b"\xff" * 4)[0::2] == (2, b"")              # CAL033
+  assert len(t.ask(33, bytes(5))[2]) == 4 * 6
+
+
+def test_fake_slave_cmd48_more_status_available_per_master():
+  t = Talker(FakeSlave(cond=0x02))
+  data = b"\x02" + bytes(13)
+  t.ask(0), t.ask(0, master="secondary")                       # Cold Start served
+  assert t.ask(48) == (0, 0x10, data)
+  assert t.ask(48, b"\x02") == (5, 0x10, b"")                  # UAL048B: 1 byte
+  assert t.ask(48, bytes(14)) == (14, 0x10, data)              # mismatch: warning with data
+  assert t.ask(48, data) == (0, 0, data)
+  assert t.ask(0, master="secondary")[1] == 0x10
+  t.slave.cond = 0                                             # UAL048C: any change sets it again
+  assert t.ask(0)[1] == 0x10
+  assert Talker(FakeSlave()).ask(48) == (0, 0x20, bytes(14))   # no condition: not set
+
+
+def test_fake_slave_data_link_layer():
+  slave = FakeSlave()
+  t = Talker(slave)
+  short = lambda cmd, **kw: t.frame(sim.build_short_frame(0, cmd, **kw))
+  assert short(1) is None and short(0)[0] == 0                 # DLL004
+  assert [short(0, delimiter=d) is not None for d in (0x0A, 0x12, 0x1A, 0x06, 0x01, 0x09, 0x0E)] == \
+    [True] * 3 + [False] * 4                                   # DLL002
+  inner = sim.build_long_frame(slave.unique_addr, 0)
+  assert t.ask(0, inner, delimiter=0x86, expansion=b"\x00") is None         # DLL003
+  assert t.frame(_bad_check(sim.build_short_frame(0, 0)))[0::2] == (0x88, b"")   # DLL009/012
+  assert t.frame(_bad_check(sim.build_long_frame(slave.unique_addr, 17, bytes(24)))) == (0x88, 0, b"")
+  assert slave.ram["msg"] != bytes(24)                         # not executed
+  assert t.frame(_bad_check(sim.build_long_frame(bytes(5), 11, slave.ram["tag"]))) is None
+  t.ask(59, b"\x12"), t.ask(0)
+  assert t.preambles == 18                                     # DLL035
+  slave.ram["poll"] = 63
+  assert t.frame(sim.build_short_frame(63, 0)) is None         # 63 is never answered
+
+
+def test_fake_slave_without_power_is_silent_and_starts_cold():
+  slave = FakeSlave()
+  t = Talker(slave)
+  t.ask(0)
+  slave.power_off()
+  assert t.ask(0) is None
+  slave.power_on()
+  assert t.ask(0)[1] == 0x20 and slave.resets == 1
+
+
+# ---------------------------------------------------------------------------
 # Scenarios against a conformant device model
 # ---------------------------------------------------------------------------
 
-STRICT = ["11", "12", "14", "15", "16", "17", "18", "19", "20"]
+NUMBERS = [n.split(" - ")[0] for n in SCENARIOS]
 
 
-@pytest.mark.parametrize("prefix", STRICT)
-def test_strict_scenario_passes_on_conformant_device(prefix):
+@pytest.mark.parametrize("prefix", NUMBERS)
+def test_scenario_passes_on_conformant_device(prefix):
   slave = FakeSlave()
-  ok, fail, results = run_scenario(scenario(prefix), slave,
-                                   on_manual=lambda s: s.reset(power_cycle=True))
+  ok, fail, results = run_scenario(scenario(prefix), slave)
   assert fail == 0, failures(results)
   assert ok == len(SCENARIOS[scenario(prefix)]["steps"])
 
 
-@pytest.mark.parametrize("prefix", ["11", "12", "18", "19", "20"])
+@pytest.mark.parametrize("prefix", NUMBERS)
+def test_scenario_passes_with_an_active_cmd48_condition(prefix):
+  # normal on a bench without a speed signal: More Status Available set from the start
+  ok, fail, results = run_scenario(scenario(prefix), FakeSlave(cond=0x02))
+  assert fail == 0, failures(results)
+
+
+@pytest.mark.parametrize("prefix", NUMBERS)
+def test_scenario_passes_at_another_polling_address(prefix):
+  slave = FakeSlave(poll_addr=7)
+  ok, fail, results = run_scenario(scenario(prefix), slave, poll_addr=7)
+  assert fail == 0, failures(results)
+  assert slave.ram["poll"] == 7
+
+
+@pytest.mark.parametrize("prefix", ["11", "12", "17", "18", "19", "20", "21", "22", "23"])
 def test_scenario_restores_device_configuration(prefix):
   slave = FakeSlave()
   before = dict(slave.ram)
-  run_scenario(scenario(prefix), slave, on_manual=lambda s: s.reset(power_cycle=True))
+  run_scenario(scenario(prefix), slave)
   after = dict(slave.ram)
   for key in ("poll", "loop", "tag", "desc", "date", "msg", "fan", "long_tag", "tsn", "pre"):
     assert after[key] == before[key], key
@@ -244,18 +493,38 @@ def test_scenario_restores_device_configuration(prefix):
 
 
 @pytest.mark.parametrize("echo", [True, "short"])
-@pytest.mark.parametrize("prefix", STRICT)
-def test_strict_scenario_passes_through_echoing_modem(prefix, echo):
+@pytest.mark.parametrize("prefix", NUMBERS)
+def test_scenario_passes_through_echoing_modem(prefix, echo):
   # Half-duplex modem echoing our request: silence checks must still work
   slave = FakeSlave(echo=echo)
-  ok, fail, results = run_scenario(scenario(prefix), slave,
-                                   on_manual=lambda s: s.reset(power_cycle=True))
+  ok, fail, results = run_scenario(scenario(prefix), slave)
   assert fail == 0, failures(results)
 
 
+@pytest.mark.parametrize("name", list(SCENARIOS))
+def test_only_cmd0_is_sent_on_a_short_address(name):
+  # DLL004: a device answers nothing else there, so such a step can only expect silence
+  wrong = [st["label"] for st in SCENARIOS[name]["steps"]
+           if st.get("cmd", 0) != 0 and not st.get("use_long") and not st.get("expect_no_response")]
+  assert not wrong
+
+
+@pytest.mark.parametrize("prefix", ["11", "12", "18", "22"])
+def test_scenario_passes_when_its_test_values_are_already_stored(prefix):
+  # an earlier run was cut off (disconnect): rewriting the same values would be no change
+  slave = FakeSlave()
+  slave.ram.update(msg=scn.NV_MSG, tag=scn.NV_TAG, desc=scn.NV_DESC, date=scn.NV_DATE,
+                   fan=scn.NV_FAN, long_tag=scn.NV_LONG_TAG)
+  slave._save()
+  before = dict(slave.ram)
+  ok, fail, results = run_scenario(scenario(prefix), slave)
+  assert fail == 0, failures(results)
+  assert [slave.ram[k] for k in ("msg", "tag", "desc", "date", "fan", "long_tag")] == \
+    [before[k] for k in ("msg", "tag", "desc", "date", "fan", "long_tag")]
+
+
 # ---------------------------------------------------------------------------
-# Scenario 17 (Universal Command Conformance, upstream v1.1.x step keys:
-# reject_rc, callable expect_rc, check, _save, _data_from)
+# Scenario 17 (Universal Command Conformance)
 # ---------------------------------------------------------------------------
 
 def _ual(**kw):
@@ -269,23 +538,11 @@ def test_ual_write_protected_device_rc7_checks_pass_and_is_restored():
   before = dict(slave.ram)
   ok, fail, results = run_scenario(scenario("17"), slave)
   failed = [lbl for i, lbl, r in failures(results)]
-  # Known scenario limitation: setup cannot write the test tag / long tag /
-  # polling address on a write-protected device, so Cmd11/21 (tag search) and
-  # the short poll at the new address correctly get no answer.
-  assert failed == ["[3.1 UAL000] Cmd11", "[3.1 UAL000] Cmd21",
-                    "[3.3 UAL003] Cmd0 short @ new addr 1",
-                    "[3.4 UAL004] Cmd11 - matching tag (long)",
-                    "[3.15 UAL015] Cmd21 - matching long tag"], failed
+  # Known scenario limitation: the polling address of a write-protected device
+  # cannot be changed, so a short poll at a new address correctly gets no answer.
+  assert failed == [f"[3.3 UAL003A] Cmd0 short addr {n}" for n in (1, 15, 16, 62)], failed
   assert all(ok for i, lbl, ok, r in results if lbl.startswith("[3.9 UAL009]"))
   for key in ("poll", "tag", "desc", "date", "msg", "fan", "long_tag"):
-    assert slave.ram[key] == before[key], key
-
-
-def test_ual_restores_device_configuration():
-  slave = FakeSlave()
-  before = dict(slave.ram)
-  run_scenario(scenario("17"), slave)
-  for key in ("poll", "loop", "tag", "desc", "date", "msg", "fan", "long_tag"):
     assert slave.ram[key] == before[key], key
 
 
@@ -299,43 +556,91 @@ def test_ual_write_protect_off_is_reported_as_info():
 @pytest.mark.parametrize("kw, step", [
   ({"faults": {"missing_cmd48"}}, "[3.1 UAL000] Cmd48"),
   ({"write_protect": True, "faults": {"wp_not_enforced"}}, "[3.9 UAL009] Cmd17 write attempt"),
-  ({"faults": {"cmd9_no_timestamp_pad"}}, "[3.11 UAL011] Cmd9 - slots 0..3"),
+  ({"faults": {"cmd9_no_timestamp_pad"}}, "[3.11 UAL011A] Cmd9 - codes 0..3"),
+  ({"faults": {"frozen_timestamp"}}, "[3.11 UAL011C] Cmd9 - time stamp has advanced"),
+  ({"faults": {"zero_device_id"}}, "[3.14 UAL014] Cmd0 long"),
+  ({"faults": {"hart5_revision"}}, "[3.14 UAL014] Cmd0 long"),
+  ({"faults": {"short_write_stored"}}, "[3.5 UAL005] Cmd12 - read back"),
+  ({"faults": {"short_write_stored"}}, "[3.6 UAL006] Cmd13 - read back"),
+  ({"faults": {"short_write_stored"}}, "[3.8 UAL008] Cmd16 - read back"),
+  ({"faults": {"short_write_stored"}}, "[3.13 UAL013A] Cmd20 - read back"),
+  ({"faults": {"counter_on_rc5"}}, "[3.5 UAL005] Cmd0 - one configuration change counted"),
+  ({"faults": {"c38_clears_both"}}, "[3.16 UAL038] Cmd0 secondary - still set"),
 ])
 def test_ual_detects_fault(kw, step):
   _, fail, results = _ual(**kw)
   assert step in [lbl for i, lbl, r in failures(results)], failures(results)
 
 
+def test_ual005_does_not_judge_unchanged_writes():
+  # V2.34 counted them and passed UAL005 on the tester: a finding of UAL038A (scenario 22)
+  _, fail, results = _ual(faults={"counter_on_same_value"})
+  assert fail == 0, failures(results)
+
+
 def test_ual_cmd9_rc14_warning_accepted_but_errors_fail():
   # RC 14 (Dynamic Variables Returned for Device Variables) is a warning with
   # full data (older BUOS firmware answered Cmd9 for codes 0-3 with it)
   step = next(st for st in SCENARIOS[scenario("17")]["steps"]
-              if st["label"].startswith("[3.11 UAL011] Cmd9 - slots"))
-  rc, data = FakeSlave()._command(9, bytes([0, 1, 2, 3]), 0x80)
-  raw, parsed = _resp(cmd=9, rc=14, data=data)
-  assert sim.evaluate_step(step, raw, parsed, 0, {})[0]
-  raw, parsed = _resp(cmd=9, rc=2)            # an error code must still fail
-  assert not sim.evaluate_step(step, raw, parsed, 0, {})[0]
+              if st["label"].startswith("[3.11 UAL011A] Cmd9 - codes 0..3"))
+  slave = FakeSlave()
+  _rc, data = slave._command(9, bytes([0, 1, 2, 3]), 0x80)
+  addr = bytes([0x80 | UNIQUE_ADDR[0]]) + UNIQUE_ADDR[1:]
+
+  def verdict(rc, data=b""):
+    out = b"\x86" + addr + bytes([9, len(data) + 2, rc, 0]) + data
+    raw = b"\xff" * 5 + out + bytes([sim.calc_checksum(out)])
+    return sim.evaluate_step(step, raw, sim.parse_response(raw), 0, {})[0]
+  assert verdict(14, data) and verdict(0, data)
+  assert not verdict(2)                       # an error code must still fail
 
 
-def test_ual_missing_saved_value_fails_the_data_from_step():
-  # Cmd7 (poll addr) read fails -> every step sending _data_from="poll" must fail,
-  # not send stale/empty data
+def test_ual_missing_saved_value_fails_every_step_that_needs_it():
+  # Cmd7 (polling address) read fails -> the steps sending it must fail, not send
+  # stale / empty data; no step may be passed because its reference is missing
   slave = FakeSlave()
   steps = [st for st in SCENARIOS[scenario("17")]["steps"]
            if not st["label"].startswith("[Setup] Cmd7")]
-  runner = sim.ScenarioRunner(port=slave, steps=steps, unique_id=None, poll_addr=0)
-  res = []
-  runner.step_result.connect(lambda i, ok, r: res.append((steps[i], ok, r)))
-  runner.run()
-  dep = [(ok, r) for st, ok, r in res if st.get("_data_from") == "poll"]
+  _runner, results, _sent = _run_steps(steps, slave)
+  dep = [(ok, r) for st, (ok, r) in zip(steps, results) if st["cmd"] == 6]
   assert dep and all(not ok and "no saved value 'poll'" in r for ok, r in dep), dep
+
+
+def test_ual_agreement_checks_compare_values_not_only_formats():
+  # UAL001 / UAL011B: a device whose commands report different values must fail
+  def failed(patch):
+    slave = FakeSlave()
+    orig = slave._command
+    slave._command = lambda cmd, data, master: patch(cmd, orig(cmd, data, master))
+    _ok, _fail, results = run_scenario(scenario("17"), slave)
+    return [lbl for i, lbl, r in failures(results)]
+
+  def patch_value(cmd, at, value):
+    def fn(c, body):
+      if c != cmd or body is None or not body[1]:
+        return body
+      rc, d = body
+      return rc, d[:at] + value + d[at + len(value):]
+    return fn
+  f = lambda v: struct.pack(">f", v)
+  assert "[3.2 UAL001] Cmd3 - agrees with Cmd1 and Cmd2" in failed(patch_value(1, 1, f(9999.0)))   # PV
+  assert "[3.2 UAL001] Cmd3 - agrees with Cmd1 and Cmd2" in failed(patch_value(2, 0, f(4.0)))      # mA
+  assert "[3.11 UAL011B] Cmd9 - agrees with Cmd2 and Cmd3" in failed(patch_value(2, 4, f(90.0)))   # %
+  assert "[3.11 UAL011B] Cmd9 - agrees with Cmd2 and Cmd3" in failed(patch_value(3, 15, f(77.0)))  # TV
+  assert "[3.7 UAL007] Cmd15 - output information" in failed(patch_value(15, 2, b"\x06"))          # units
+
+
+def test_ual_time_stamp_may_wrap_at_midnight():
+  slave = FakeSlave()
+  steps = [st for st in SCENARIOS[scenario("17")]["steps"] if "UAL011C" in st["label"]]
+  slave.clock = 24 * 3600 * 32000 - 2 * 32000            # wraps between the two requests
+  _runner, results, _sent = _run_steps([scn._discover()] + steps, slave)
+  assert len(steps) == 2 and all(ok for ok, r in results), results
 
 
 @pytest.mark.parametrize("name", list(SCENARIOS))
 def test_every_scenario_runs_without_io_errors(name):
-  ok, fail, results = run_scenario(name, FakeSlave(),
-                                   on_manual=lambda s: s.reset(power_cycle=True))
+  ok, fail, results = run_scenario(name, FakeSlave())
   assert ok + fail == len(SCENARIOS[name]["steps"])
   assert not [r for r in results if r[3].startswith("IO error")]
 
@@ -345,11 +650,11 @@ def test_power_cycle_scenarios_never_send_cmd42():
   # with CyclePower: no scenario may restart the device with Cmd42
   for name, sc in SCENARIOS.items():
     assert not [st for st in sc["steps"] if st.get("cmd") == 42], name
-  for prefix in ("15", "18", "19"):
+  for prefix in ("15", "18", "19", "23"):
     sc = SCENARIOS[scenario(prefix)]
     assert sc.get("manual_only"), prefix
     slave = FakeSlave()
-    run_scenario(scenario(prefix), slave, on_manual=lambda s: s.reset(power_cycle=True))
+    run_scenario(scenario(prefix), slave)
     assert slave.resets == 1, prefix   # exactly the operator's power cycle
 
 
@@ -372,6 +677,7 @@ DETECTS = [
   ("14", "broadcast_any_cmd"),
   ("11", "counter_on_rc5"),
   ("3", "wrong_master_bit"),
+  ("7", "bad_check_silent"),
   ("12", "wrong_master_bit"),
   ("20", "c33_always_4_slots"),
   ("20", "c33_no_rc5"),
@@ -380,15 +686,267 @@ DETECTS = [
   ("20", "c44_any_unit"),
   ("20", "c49_no_rc5"),
   ("20", "c40_accepted"),
+  ("8", "hart5_revision"),
 ]
 
 
 @pytest.mark.parametrize("prefix,fault", DETECTS)
 def test_scenario_detects_defect(prefix, fault):
   slave = FakeSlave(faults={fault})
-  ok, fail, results = run_scenario(scenario(prefix), slave,
-                                   on_manual=lambda s: s.reset(power_cycle=True))
+  ok, fail, results = run_scenario(scenario(prefix), slave)
   assert fail > 0, f"scenario {prefix} did not detect '{fault}'"
+
+
+def test_scenario_11_detects_every_short_write_that_is_stored():
+  _ok, _fail, results = run_scenario(scenario("11"), FakeSlave(faults={"short_write_stored"}))
+  assert {lbl.split(" - ")[0] for i, lbl, r in failures(results)} == {"Cmd12", "Cmd13", "Cmd16"}, failures(results)
+
+
+def _answering(body):
+  """A device that answers every command but Cmd0 with this (response code, data)."""
+  slave = FakeSlave()
+  command = slave._command
+  slave._command = lambda cmd, data, master: body if cmd else command(cmd, data, master)
+  return slave
+
+
+@pytest.mark.parametrize("prefix", ["1", "3", "5", "6", "8", "9", "10", "13"])
+def test_scenario_fails_when_only_cmd0_is_implemented(prefix):
+  _ok, _fail, results = run_scenario(scenario(prefix), _answering((64, b"")))
+  reads = [lbl for st, (i, lbl, ok, r) in zip(SCENARIOS[scenario(prefix)]["steps"], results) if st["cmd"]]
+  assert [lbl for i, lbl, r in failures(results)] == reads
+
+
+@pytest.mark.parametrize("prefix", ["10", "13"])
+def test_scenario_fails_when_the_answers_carry_no_data(prefix):
+  _ok, _fail, results = run_scenario(scenario(prefix), _answering((0, b"")))
+  reads = [lbl for st, (i, lbl, ok, r) in zip(SCENARIOS[scenario(prefix)]["steps"], results) if st["cmd"]]
+  assert [lbl for i, lbl, r in failures(results)] == reads
+
+
+def test_scenario_13_detects_a_device_without_variable_status():
+  slave = FakeSlave()
+  command = slave._command
+
+  def without_status(cmd, data, master):
+    rc, d = command(cmd, data, master)
+    if cmd == 9:                                     # 8 bytes per slot, the last one is the status
+      d = bytes(0 if 0 < i < len(d) - 4 and i % 8 == 0 else b for i, b in enumerate(d))
+    return rc, d
+  slave._command = without_status
+  _ok, _fail, results = run_scenario(scenario("13"), slave)
+  assert [r for i, lbl, r in failures(results)] == ["the status of every device variable is 0x00"]
+
+
+def test_scenario_8_reports_the_revision_in_byte_4():
+  _ok, _fail, results = run_scenario(scenario("8"), FakeSlave())
+  assert results[0][3].endswith(sim.INFO_SEP + "HART revision 7")
+  _ok, _fail, results = run_scenario(scenario("8"), FakeSlave(faults={"hart5_revision"}))
+  assert "HART revision 5" in results[0][3]
+
+
+@pytest.mark.parametrize("state", [{"loop": 0}, {"tsn": scn.CP_TSN}], ids=["loop signaling off", "test S/N stored"])
+def test_scenario_20_passes_whatever_state_the_device_is_in(state):
+  slave = FakeSlave()
+  slave.ram.update(state)
+  slave._save()
+  _ok, fail, results = run_scenario(scenario("20"), slave)
+  assert fail == 0, failures(results)
+  assert {key: slave.ram[key] for key in state} == state
+
+
+def test_emerson_phase_of_scenario_9_sends_5_preambles():
+  steps = [st for st in SCENARIOS[scenario("9")]["steps"] if st["label"].startswith("[Emerson]")]
+  assert len(steps) == 3 and all(st["preambles"] == 5 for st in steps)
+
+
+# ---------------------------------------------------------------------------
+# Scenarios 21-23: a fault fails the steps of the HART Test System test that
+# found it, and no others
+# ---------------------------------------------------------------------------
+
+def failed_test_ids(results):
+  return {lbl[1:lbl.index("]")] for i, lbl, r in failures(results)}
+
+
+@pytest.mark.parametrize("prefix,fault,test_ids", [
+  ("21", "phys_type_dropped", {"DLL002"}),
+  ("21", "answers_non_stx", {"DLL002"}),
+  ("21", "embedded_frame_answered", {"DLL003"}),
+  ("21", "short_any_cmd", {"DLL004"}),
+  ("21", "bad_check_silent", {"DLL009/012"}),
+  ("21", "bad_check_executed", {"DLL009/012"}),
+  ("21", "bad_check_broadcast", {"DLL009/012"}),
+  ("21", "lost_preambles", {"DLL035"}),
+  ("22", "late_status", {"UAL003C", "UAL003E", "UAL038C", "UAL048B"}),
+  ("22", "c9_rc30_8_slots", {"UAL011A"}),
+  ("22", "counter_on_same_value", {"UAL038A"}),
+  ("22", "c38_clears_both", {"UAL038C"}),
+  ("22", "c38_short_accepted", {"UAL038B"}),
+  ("22", "c38_rc9_with_counter", {"UAL038B"}),
+  ("22", "c38_no_counter_check", {"UAL038B"}),
+  ("22", "c48_short_rc14", {"UAL048B"}),
+  ("22", "c48_confirm_clears_both", {"UAL048B"}),
+  ("22", "c33_ff_accepted", {"CAL033"}),
+  ("22", "c44_any_unit", {"CAL044"}),
+  ("23", "no_c6_persistence", {"UAL003D"}),
+  ("23", "no_persistence", {"UAL003D", "UAL038A"}),
+  ("23", "no_cold_start", {"UAL010"}),
+  ("23", "shared_cold_start", {"UAL010"}),
+  ("23", "c48_no_msa", {"UAL048B", "UAL048C"}),
+  ("23", "c48_zero_data", {"UAL048B", "UAL048C"}),
+  ("23", "c48_short_rc14", {"UAL048B"}),
+  ("23", "c48_confirm_clears_both", {"UAL048B"}),
+])
+def test_tester_scenario_reports_the_fault_under_its_test_id(prefix, fault, test_ids):
+  _ok, _fail, results = run_scenario(scenario(prefix), FakeSlave(faults={fault}, cond=0x02))
+  assert failed_test_ids(results) == test_ids, failures(results)
+
+
+def test_dll002_covers_every_delimiter_without_expansion_bytes():
+  steps = [st for st in SCENARIOS[scenario("21")]["steps"] if st["label"].startswith("[DLL002]")]
+  assert sorted(st["delimiter"] for st in steps) == [d for d in range(256) if not d & 0x60]
+  for st in steps:
+    is_request = st["delimiter"] & 0x07 == 0x02
+    assert bool(st.get("expect_no_response")) != is_request, st["label"]
+    assert st["use_long"] == bool(st["delimiter"] & 0x80), st["label"]
+
+
+def _requests(prefix, slave):
+  """Run a scenario; returns [(test ID, command, request data)] of its frames."""
+  steps = SCENARIOS[scenario(prefix)]["steps"]
+  runner = sim.ScenarioRunner(port=slave, steps=steps, unique_id=None, poll_addr=0)
+  sent = []
+
+  def on_sent(i, label, tx, rx, latency):
+    frame = tx.lstrip(b"\xff")
+    k = 6 if frame[0] & 0x80 else 2                 # delimiter, 5 or 1 address bytes
+    sent.append((label[1:].split("]")[0], frame[k], frame[k + 2:-1]))
+  runner.step_done.connect(on_sent)
+  runner.run()
+  return sent
+
+
+def test_scenario_22_repeats_the_requests_of_the_tester_logs():
+  slave = FakeSlave(cond=0x02)
+  slave.ram["ccc"] = 0x0183
+  sent = _requests("22", slave)
+  counter = next(d for t, c, d in reversed(sent) if (t, c) == ("UAL038B", 38))
+  below = (int.from_bytes(counter, "big") - 2).to_bytes(2, "big")
+  c48 = b"\x02" + bytes(len(slave._c48_data()) - 1)
+  for test_id, cmd, requests in (
+      ("UAL003C", 6, [b"\x00\x00", b"\x01\x01"]),
+      ("UAL003E", 6, [b"\x01", b"\x00"]),
+      ("UAL011A", 9, [bytes(9)]),
+      ("UAL038B", 38, [b"\x01", below, counter]),
+      ("UAL048B", 48, [b"", b"\x02", c48]),
+      ("CAL033", 33, [b"\xff\xff\xff\xff"])):
+    got = [d for t, c, d in sent if (t, c) == (test_id, cmd)]
+    assert [d for d in got if d in requests] == requests, (test_id, got)
+
+
+@pytest.mark.parametrize("cond, confirmed", [
+  (0x02, {PRIMARY: 0x02}), (0x02, {SECONDARY: 0x02}), (0x02, {PRIMARY: 0x02, SECONDARY: 0x02}),
+  (0x00, {PRIMARY: 0x02, SECONDARY: 0x02}),       # confirmed, then the condition cleared
+])
+def test_scenario_22_passes_whatever_was_confirmed_before(cond, confirmed):
+  slave = FakeSlave(cond=cond)
+  rest = slave._c48_data()[1:]
+  slave.confirmed = {master: bytes([byte0]) + rest for master, byte0 in confirmed.items()}
+  _ok, fail, results = run_scenario(scenario("22"), slave)
+  assert fail == 0, failures(results)
+
+
+@pytest.mark.parametrize("n_codes, rc, slots, passes", [
+  (3, 0, 3, True), (8, 0, 8, True), (9, 0, 8, True), (9, 14, 8, True),
+  (9, 30, 7, True), (5, 30, 4, True),             # a device that serves only 4-7 variables
+  (9, 30, 8, False), (4, 30, 4, False), (9, 30, 3, False), (8, 0, 7, False), (9, 0, 9, False),
+])
+def test_cmd9_slot_rules(n_codes, rc, slots, passes):
+  step = next(st for st in SCENARIOS[scenario("22")]["steps"] if st.get("data") == bytes(n_codes)
+              and st["label"].startswith("[UAL011A]"))
+  data = b"\x00" + bytes([0, 0, 57, 0, 0, 0, 0, 0xC0]) * slots + bytes(4)
+  raw, p = _resp(cmd=9, rc=rc, data=data, addr=0x80, delim=0x06)
+  assert ev(dict(step, use_long=False), raw, p)[0] == passes
+
+
+def test_abort_of_scenario_22_turns_the_loop_current_signaling_on_again():
+  slave = FakeSlave()
+  _run_with_abort("22", slave, abort_after_label="[UAL003C] Cmd6 00 00 - loop current signaling off")
+  assert (slave.ram["poll"], slave.ram["loop"], slave.ram["ccflag"]) == (0, 1, 0)
+
+
+def test_scenario_23_fails_when_the_power_was_not_removed():
+  # UAL010 on V2.37: the operator confirmed the prompt, but the device kept its power
+  def operator_misses_the_power(slave, text):
+    if not text.startswith(("Remove power", "Restore power")):
+      operator(slave, text)
+  _ok, _fail, results = run_scenario(scenario("23"), FakeSlave(), on_manual=operator_misses_the_power)
+  assert failed_test_ids(results) == {"UAL010"}
+  label, reason = failures(results)[0][1:]
+  assert label == "[UAL010] Cmd0 - silent without power" and "expected silence" in reason
+
+
+def test_scenario_23_fails_when_no_condition_changed():
+  # UAL048B/C on the certification bench: no speed signal source
+  def operator_changes_nothing(slave, text):
+    if not text.startswith("Change a condition"):
+      operator(slave, text)
+  _ok, _fail, results = run_scenario(scenario("23"), FakeSlave(cond=0x02), on_manual=operator_changes_nothing)
+  assert failed_test_ids(results) == {"UAL048B", "UAL048C"}
+  assert "no condition has changed" in failures(results)[0][2], failures(results)
+  prompt = next(i for i, st in enumerate(SCENARIOS[scenario("23")]["steps"])
+                if st.get("manual", "").startswith("Change a condition"))
+  assert min(i for i, _lbl, _r in failures(results)) > prompt
+
+
+@pytest.mark.parametrize("stored", [(5, 0), (5, 1), (0, 0)])
+def test_scenario_23_when_the_device_already_holds_the_test_values(stored):
+  slave = FakeSlave(poll_addr=stored[0])
+  slave.ram["loop"] = slave.nv["loop"] = stored[1]
+  _ok, fail, results = run_scenario(scenario("23"), slave, poll_addr=stored[0])
+  assert fail == 0, failures(results)
+  assert (slave.ram["poll"], slave.ram["loop"]) == stored
+
+
+class LatePowerSlave(FakeSlave):
+  """Gets its power back only after some unanswered requests."""
+  def write(self, frame):
+    if not self.powered:
+      self.unanswered = getattr(self, "unanswered", 0) + 1
+      if self.unanswered > 5:
+        self.power_on()
+    return super().write(frame)
+
+
+@pytest.mark.parametrize("cancel_at", [1, 2, 3])
+def test_cancel_at_any_prompt_of_scenario_23_restores_the_polling_address(cancel_at):
+  # Cancel at the 2nd prompt: the device is still without power
+  slave = LatePowerSlave()
+  steps, ran = _run_with_abort("23", slave, cancel_at=cancel_at)
+  assert ran[-1] == steps[-1]["label"]
+  assert slave.powered
+  assert [slave.nv[k] for k in ("poll", "loop", "ccflag")] == [0, 1, 0]
+
+
+def test_operator_error_fails_the_test_and_not_the_whole_run():
+  def confused(slave, text):
+    raise AssertionError("unknown prompt")
+  with pytest.raises(AssertionError, match="unknown prompt"):
+    run_scenario(scenario("23"), FakeSlave(), on_manual=confused)
+
+
+def test_scenario_23_restores_the_address_before_the_long_last_prompt():
+  steps = SCENARIOS[scenario("23")]["steps"]
+  last_prompt = max(i for i, st in enumerate(steps) if "manual" in st)
+  before = [st for st in steps[:last_prompt] if st.get("cmd") == 6]
+  assert before[-1]["data_from"] == "orig7"
+
+
+def test_abort_of_scenario_21_restores_the_response_preambles():
+  slave = FakeSlave()
+  _run_with_abort("21", slave, abort_after_label="[DLL035] Cmd59 - 18 response preambles")
+  assert slave.ram["pre"] == 5
 
 
 # ---------------------------------------------------------------------------
@@ -439,9 +997,10 @@ def test_runner_sleep_returns_at_once_after_abort():
   assert _t.perf_counter() - t0 < 0.5
 
 
-def test_exchange_stops_waiting_when_stop_event_is_set():
+def test_exchange_stops_waiting_when_stop_event_is_set(monkeypatch):
   import threading
   import time as _t
+  monkeypatch.setattr(sim, "time", time)        # real time: is the wait really cut short?
   silent = FakeSlave(poll_addr=7)               # never answers address 0
   stop = threading.Event()
   stop.set()
@@ -456,10 +1015,14 @@ def test_exchange_stops_waiting_when_stop_event_is_set():
 
 RESTORE_FIRST = {
   "11": "Cmd17 - restore message",
+  "12": "Cmd18 - restore tag/descriptor/date",
   "17": "[Restore] Cmd6 - original polling address",
   "18": "Cmd17 - restore message",
   "19": "Cmd6 - restore original loop configuration",
   "20": "[Restore] Cmd49 - original transducer S/N",
+  "21": "[Restore] Cmd59 - original response preambles",
+  "22": "[Restore] Cmd6 - original polling address",
+  "23": "[Restore] Cmd6 - original polling address",
 }
 
 
@@ -471,8 +1034,10 @@ def test_scenario_teardown_is_marked_restore(prefix):
   assert not any(st.get("restore") for st in steps[:first])
 
 
-def _run_with_abort(prefix, slave, abort_after_label=None, cancel_manual=False, hard=False):
+def _run_with_abort(prefix, slave, abort_after_label=None, cancel_at=None, hard=False):
+  """cancel_at: the operator does what the prompts say, but cancels this one (1 = first)."""
   steps = list(SCENARIOS[scenario(prefix)]["steps"])
+  assert abort_after_label is None or abort_after_label in [st["label"] for st in steps]
   runner = sim.ScenarioRunner(port=slave, steps=steps, unique_id=None, poll_addr=0)
   ran = []
 
@@ -481,8 +1046,19 @@ def _run_with_abort(prefix, slave, abort_after_label=None, cancel_manual=False, 
     if steps[i]["label"] == abort_after_label:
       runner.abort(restore=not hard)
   runner.step_result.connect(on_result)
-  runner.manual_prompt.connect(lambda i, t: runner.confirm_manual(not cancel_manual))
+  prompts, errors = [], []
+
+  def on_prompt(i, text):
+    prompts.append(text)
+    try:
+      if len(prompts) != cancel_at:
+        operator(slave, text)
+    except Exception as ex:
+      errors.append(ex)
+    runner.confirm_manual(len(prompts) != cancel_at and not errors)
+  runner.manual_prompt.connect(on_prompt)
   runner.run()
+  assert not errors and (cancel_at is None or len(prompts) == cancel_at), errors
   return steps, ran
 
 
@@ -504,7 +1080,7 @@ def test_hard_abort_runs_nothing_more():
 
 def test_operator_cancel_at_power_cycle_still_restores_polling_address():
   slave = FakeSlave()
-  steps, ran = _run_with_abort("19", slave, cancel_manual=True)
+  steps, ran = _run_with_abort("19", slave, cancel_at=1)
   assert slave.ram["poll"] == 0                                  # not stranded at 5
   assert ran[-1] == steps[-1]["label"]
 
@@ -539,8 +1115,20 @@ class CannedPort:
     return len(frame)
 
 
+def test_worker_ends_when_stopped_right_after_its_start():
+  # Window closed at once, or a busy PC: stop() comes before the thread's first line
+  from PyQt5.QtCore import QThread
+  worker = sim.HartWorker()
+  worker.wait = lambda: QThread.wait(worker, 2000)       # the program waits without a limit
+  worker.start()
+  worker.stop()
+  ended = worker.isFinished()
+  worker.stop()                 # a running thread must not outlive the test
+  assert ended
+
+
 def test_worker_decodes_by_reply_command():
-  cmd1_reply = FakeSlave()._handle(sim.build_short_frame(0, 1))
+  cmd1_reply = FakeSlave()._handle(sim.build_long_frame(UNIQUE_ADDR, 1))
   worker = sim.HartWorker()
   worker._port, worker._timeout = CannedPort(cmd1_reply), 0.01
   got = []
@@ -561,7 +1149,7 @@ def test_worker_refuses_long_frame_without_unique_id():
 
 
 def test_decode_cmd15_device_information():
-  raw = FakeSlave()._handle(sim.build_short_frame(0, 15))
+  raw = FakeSlave()._handle(sim.build_long_frame(UNIQUE_ADDR, 15))
   d = sim.decode_response(15, sim.parse_response(raw)["payload"])
   assert "error" not in d
   assert {"PV alarm selection", "PV transfer function", "PV range units",
@@ -578,6 +1166,8 @@ def test_response_code_text_is_command_specific():
   assert sim.response_code_text(9, 14) == "Warning: Dynamic Variables Returned for Device Variables"
   assert sim.response_code_text(18, 9) == "Invalid Date Code Detected"
   assert sim.response_code_text(38, 9) == "Configuration Change Counter Mismatch"
+  assert sim.response_code_text(48, 14) == "Warning: Status Bytes Mismatch"
+  assert sim.response_code_text(48, 5) == "Too few data bytes received"
   assert sim.response_code_text(1, 64) == "Command not implemented"      # single meaning
   assert sim.response_code_text(1, 9) == "Response code 9 (undefined for Cmd1)"
   assert sim.response_code_text(130, 5) == "Too few data bytes received"  # device-specific cmd
@@ -597,7 +1187,8 @@ def test_parse_response_and_evaluate_step_use_command_specific_text():
 class TimedPort:
   """The reply becomes readable `latency_s` after the request has left the
   wire. native=True: write() blocks until the frame is sent (native UART);
-  False: it returns at once (USB adapter buffers the frame)."""
+  False: it returns at once (USB adapter buffers the frame). Runs on the
+  simulator's clock, like the exchange it times."""
   is_open = True
 
   def __init__(self, reply, latency_s, native):
@@ -605,10 +1196,10 @@ class TimedPort:
     self.t_ready, self.taken = None, False
 
   def write(self, frame):
-    t0 = time.perf_counter()
+    t0 = sim.time.perf_counter()
     on_wire = len(frame) * sim.HART_BITS_PER_CHAR / sim.HART_BAUD
     if self.native:
-      _REAL_SLEEP(on_wire)
+      sim.time.sleep(on_wire)
     self.t_ready = t0 + on_wire + self.latency_s
     return len(frame)
 
@@ -620,7 +1211,7 @@ class TimedPort:
 
   @property
   def in_waiting(self):
-    ready = self.t_ready is not None and time.perf_counter() >= self.t_ready
+    ready = self.t_ready is not None and sim.time.perf_counter() >= self.t_ready
     return len(self.reply) if ready and not self.taken else 0
 
   def read(self, n):
@@ -630,9 +1221,8 @@ class TimedPort:
 
 @pytest.mark.parametrize("native", [False, True], ids=["usb_adapter", "native_uart"])
 def test_latency_measured_from_end_of_transmission(monkeypatch, native):
-  monkeypatch.setattr(sim.time, "sleep", _REAL_SLEEP)
   monkeypatch.setattr(sim, "frame_tx_time_s", _REAL_TX_TIME)
-  frame = sim.build_short_frame(0, 1)
+  frame = sim.build_long_frame(UNIQUE_ADDR, 1)
   reply = FakeSlave()._handle(frame)
   got, latency_ms, _raw = sim.hart_exchange(TimedPort(reply, 0.150, native), frame, 1.0)
   assert got == reply

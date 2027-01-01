@@ -4,8 +4,9 @@ Most response codes 8-15, 17-31 and 37+ mean something different for every
 command (e.g. RC 14 is "Span too small" for Cmd35 but a warning about the
 returned Dynamic Variables for Cmd9). Generated from the command tables in
 buos_src/hart/hart_spec (universal commands 1-22, common practice 33-109);
-Cmd38 code 9 added from the Universal Command Specification. Response code 0
-and the single-meaning codes are in RESPONSE_CODES (hart_master_simulator).
+Cmd38 code 9 added from the Universal Command Specification, Cmd48 code 14 from
+the HART Test System (UAL048B). Response code 0 and the single-meaning codes are
+in RESPONSE_CODES (hart_master_simulator).
 """
 
 # Codes with one meaning for every command (Command Summary Specification)
@@ -234,6 +235,10 @@ CMD_RESPONSE_CODES = {
     7: 'In Write Protect Mode',
     16: 'Access Restricted',
     32: 'Busy',
+  },
+  48: {
+    8: 'Warning: Update Failure',
+    14: 'Warning: Status Bytes Mismatch',
   },
   49: {
     5: 'Too Few Data Bytes Received',

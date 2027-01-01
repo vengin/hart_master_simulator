@@ -40,8 +40,9 @@ HART_STOPBITS = serial.STOPBITS_ONE
 HART_BYTESIZE = serial.EIGHTBITS
 
 # Delimiter byte: bit 7 = long (unique-ID) address, bits 6-5 = number of
-# expansion bytes, bits 2-0 = frame type. Primary vs secondary master is NOT
-# in the delimiter: it is bit 7 of the (first) address byte.
+# expansion bytes, bits 4-3 = physical layer type, bits 2-0 = frame type.
+# Primary vs secondary master is NOT in the delimiter: it is bit 7 of the
+# (first) address byte.
 FRAME_BACK = 0x01           # burst frame, slave -> masters
 FRAME_STX  = 0x02           # master -> slave request (primary AND secondary)
 FRAME_ACK  = 0x06           # slave -> master response
@@ -50,6 +51,8 @@ DELIM_SHORT_STX = FRAME_STX                    # 0x02
 DELIM_LONG_STX  = DELIM_LONG_BIT | FRAME_STX   # 0x82
 DELIM_SHORT_ACK = FRAME_ACK                    # 0x06
 DELIM_LONG_ACK  = DELIM_LONG_BIT | FRAME_ACK   # 0x86
+DELIM_EXPANSION_SHIFT = 5
+MAX_EXPANSION_BYTES = 3
 
 # Address byte 0 flags
 ADDR_PRIMARY_MASTER_BIT = 0x80  # 1 = primary master, 0 = secondary master
@@ -69,6 +72,7 @@ HART_BITS_PER_CHAR = 11
 # 28 character times of the end of the request = 308 bit times = ~257 ms
 HART_STO_CHARS = 28
 HART_STO_MS = HART_STO_CHARS * HART_BITS_PER_CHAR / HART_BAUD * 1000.0
+NO_ANSWER_S = HART_STO_MS / 1000.0 + 0.05   # ... as seen here, behind a USB adapter
 
 
 # Response code byte with bit 7 set = communication error summary
@@ -162,28 +166,36 @@ def _master_bit(master_type: str) -> int:
   return ADDR_PRIMARY_MASTER_BIT if master_type == "primary" else 0x00
 
 
+def _build_frame(delimiter: int, addr_bytes: bytes, command: int, data: bytes,
+                 preamble_count: int, expansion: bytes) -> bytes:
+  if len(expansion) > MAX_EXPANSION_BYTES:
+    raise ValueError(f"{len(expansion)} expansion bytes, maximum {MAX_EXPANSION_BYTES}")
+  frame_body = (bytes([delimiter | len(expansion) << DELIM_EXPANSION_SHIFT]) + addr_bytes
+                + expansion + bytes([command, len(data)]) + data)
+  return bytes([0xFF] * preamble_count) + frame_body + bytes([calc_checksum(frame_body)])
+
+
 def build_short_frame(address: int, command: int, data: bytes = b"",
-                      preamble_count: int = 5,
-                      master_type: str = "primary") -> bytes:
+                      preamble_count: int = 5, master_type: str = "primary",
+                      delimiter: int = DELIM_SHORT_STX, expansion: bytes = b"") -> bytes:
   """STX request with a short (polling) address. The master type is bit 7 of
-  the address byte (1 = primary, 0 = secondary); the delimiter is 0x02 for both."""
+  the address byte (1 = primary, 0 = secondary); the delimiter is 0x02 for both.
+  delimiter / expansion: other frames for data link layer tests; the number of
+  expansion bytes is put into the delimiter here."""
   addr_byte = _master_bit(master_type) | (address & ADDR_MASK)
-  frame_body = bytes([DELIM_SHORT_STX, addr_byte, command, len(data)]) + data
-  cs = calc_checksum(frame_body)
-  return bytes([0xFF] * preamble_count) + frame_body + bytes([cs])
+  return _build_frame(delimiter, bytes([addr_byte]), command, data, preamble_count, expansion)
 
 
 def build_long_frame(unique_id: bytes, command: int, data: bytes = b"",
-                     preamble_count: int = 5,
-                     master_type: str = "primary") -> bytes:
+                     preamble_count: int = 5, master_type: str = "primary",
+                     delimiter: int = DELIM_LONG_STX, expansion: bytes = b"") -> bytes:
   """STX request with a long (unique-ID) address.
   unique_id: 5 bytes = HART 7 Expanded Device Type (6 LSBs of MSB, LSB) +
   Device ID[3]; all zeros = Broadcast Address. Byte 0 bit 7 = primary master,
-  bit 6 (burst) is always 0 in a master request."""
+  bit 6 (burst) is always 0 in a master request.
+  delimiter / expansion: as in build_short_frame."""
   addr_bytes = bytes([_master_bit(master_type) | (unique_id[0] & ADDR_MASK)]) + bytes(unique_id[1:5])
-  frame_body = bytes([DELIM_LONG_STX]) + addr_bytes + bytes([command, len(data)]) + data
-  cs = calc_checksum(frame_body)
-  return bytes([0xFF] * preamble_count) + frame_body + bytes([cs])
+  return _build_frame(delimiter, addr_bytes, command, data, preamble_count, expansion)
 
 
 def _find_frame_start(raw: bytes) -> tuple[int, int]:
@@ -314,11 +326,14 @@ def frame_tx_time_s(frame: bytes) -> float:
 
 
 def hart_exchange(port, frame: bytes, timeout_s: float,
-                  stop_evt: threading.Event | None = None) -> tuple[bytes, float, bytes]:
+                  stop_evt: threading.Event | None = None,
+                  hurry_evt: threading.Event | None = None) -> tuple[bytes, float, bytes]:
   """Send `frame`, collect the answer. Returns (reply, latency_ms, raw):
   reply = slave bytes without any echo of the request (b"" = no response),
   latency from end of our transmission to the first reply byte.
-  Setting `stop_evt` ends the wait for the answer early (abort/disconnect)."""
+  Setting `stop_evt` ends the exchange at once (disconnect). Setting `hurry_evt`
+  (ABORT) ends it as soon as the line is free for the next request: an answer that
+  has begun is read to its end, one that is overdue is not waited for."""
   port.reset_input_buffer()
   # The last bit leaves the wire one frame time after the write starts: a USB
   # adapter's write() returns at once, a native UART's only when (nearly) all
@@ -348,6 +363,9 @@ def hart_exchange(port, frame: bytes, timeout_s: float,
       time.sleep(0.05)
       if not port.in_waiting:
         break
+    elif (hurry_evt is not None and hurry_evt.is_set()
+          and time.perf_counter() > t_tx_end + NO_ANSWER_S):
+      break
     else:
       time.sleep(0.005)              # waiting for the first byte: fine-grained
 
@@ -646,7 +664,7 @@ class HartWorker(QThread):
     super().__init__()
     self._port = None
     self._queue = queue.Queue()
-    self._running = False
+    self._stop_evt = threading.Event()  # never cleared: stop() also counts before run() starts
     # Held for every request/response on the port; the ScenarioRunner uses the
     # same lock, so two threads never talk on the bus at the same time
     self.io_lock = threading.Lock()
@@ -711,8 +729,7 @@ class HartWorker(QThread):
     return dropped
 
   def run(self):
-    self._running = True
-    while self._running:
+    while not self._stop_evt.is_set():
       try:
         item = self._queue.get(timeout=0.1)
       except queue.Empty:
@@ -765,7 +782,7 @@ class HartWorker(QThread):
       self.error_occurred.emit(f"IO error: {e}")
 
   def stop(self):
-    self._running = False
+    self._stop_evt.set()
     self._cancel.set()
     self.wait()
     self._cancel.clear()
@@ -829,7 +846,9 @@ LOG_AUTO_BAND_BG = "#14213d"
 # --- SCENARIO ENGINE --------------------------------------------------------
 #
 # Optional step keys (besides those listed in scenarios.py):
-#   expect_rc            int | list   response code(s) required
+#   expect_rc            int | list   response code(s) required (default: 0); or a
+#                                     callable (saved) -> (code(s), remark)
+#   reject_rc            int | list   any response code passes except these
 #   expect_status_set    int          device status (st2) bits that must be set
 #   expect_status_clear  int          device status bits that must be clear
 #   expect_payload       ref          response data must equal ref
@@ -839,23 +858,38 @@ LOG_AUTO_BAND_BG = "#14213d"
 #                                     Unsigned-16 at data[offset] must equal the
 #                                     one in saved ref at ref_offset plus delta
 #                                     (int or list of ints, modulo 2^16)
+#   check                callable     (parsed, saved) -> (ok, message): content check
+#                                     of the response
+#   expect_no_response   bool         only silence passes
+#   expect_comm_error    int          the answer must be a communication error with
+#                                     exactly this status byte (0x88 = bad check
+#                                     byte) and no data
+#   expect_preambles     int          number of preambles before the response
 #   save_as              str          store the response data under this name
+#   save_status_as       str          store [response code, device status]
 #   data_from            ref          request data taken from a saved response
 #   data_u16             {ref, offset, delta}
 #                                     request data = Unsigned-16 at saved ref
 #                                     [offset] plus delta (mod 2^16)
 #   broadcast            bool         long frame to the Broadcast Address
+#   delimiter            int          send this delimiter instead of 0x02 / 0x82
+#   expansion            bytes        0-3 expansion bytes after the address
+#   _addr                int          polling address instead of the GUI's
+#   _corrupt_cs          bool         send a wrong check byte
+#   timeout              float        wait at most this long for an answer (can
+#                                     only shorten the timeout set in the GUI)
 #   retries / retry_delay int / float resend while there is no response
 #   manual               str          no frame: ask the operator, wait for OK
 #   restore              bool         teardown step: still runs after ABORT or an
 #                                     operator Cancel (lib/scenarios.py RESTORE_FROM)
 #
-# A ref is bytes, a saved name, or (name, start, end) for a slice of it.
+# A ref is bytes, a saved name, (name, start, end) for a slice of it, or a
+# callable(saved) -> bytes.
 # Steps with any expect_*/save_as key are strict: silence is always a failure.
 
 STEP_EXPECT_KEYS = ("expect_rc", "reject_rc", "check", "expect_status_set",
                     "expect_status_clear", "expect_payload", "expect_payload_one_of",
-                    "expect_u16", "save_as")
+                    "expect_u16", "expect_comm_error", "expect_preambles", "save_as")
 
 # Separates an informational remark (warning that does not fail the step) from
 # the result text in evaluate_step()'s reason.
@@ -863,15 +897,20 @@ INFO_SEP = " | info: "
 
 
 def resolve_ref(ref, saved: dict) -> bytes:
+  """Bytes a ref stands for. KeyError(name) if that response was not saved."""
   if isinstance(ref, (bytes, bytearray)):
     return bytes(ref)
+  if callable(ref):
+    return ref(saved)
   if isinstance(ref, str):
-    if ref not in saved:
-      raise KeyError(f"no saved response '{ref}' (earlier step failed?)")
     return saved[ref]
   if isinstance(ref, (tuple, list)) and len(ref) == 3:
     return resolve_ref(ref[0], saved)[ref[1]:ref[2]]
   raise ValueError(f"bad reference {ref!r}")
+
+
+def _data_text(data: bytes) -> str:
+  return data.hex(" ") or "(none)"
 
 
 def _bits_text(mask: int) -> str:
@@ -887,6 +926,13 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
                   saved: dict, request_uid: bytes | None = None) -> tuple[bool, str]:
   """Decide whether one scenario step passed. Pure function (no I/O, no Qt).
   Returns (ok, reason)."""
+  try:
+    return _evaluate_step(step, raw, parsed, poll_addr, saved, request_uid)
+  except KeyError as ex:                     # a ref, expect_rc or check needs it
+    return False, f"no saved response '{ex.args[0]}' (earlier step failed?)"
+
+
+def _evaluate_step(step, raw, parsed, poll_addr, saved, request_uid):
   cmd = step.get("cmd")
   use_long = bool(step.get("use_long", False))
   master = step.get("master", "primary")
@@ -903,7 +949,10 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
       return True, "silent (no device at this address)"
     return False, f"device answered at polling address {step_addr} (configured: {poll_addr})"
 
+  exp_comm = step.get("expect_comm_error")
   if not raw:
+    if exp_comm is not None:
+      return False, f"no response, expected communication status 0x{exp_comm:02X}"
     return False, "no response"
   if not parsed or not parsed.get("ok"):
     return False, f"parse error: {(parsed or {}).get('error', 'unknown')}"
@@ -927,7 +976,15 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
   elif request_uid is not None and len(addr) == 5:
     if bytes([addr[0] & ADDR_MASK]) + bytes(addr[1:]) != bytes([request_uid[0] & ADDR_MASK]) + bytes(request_uid[1:5]):
       return False, "response long address differs from the request"
-  if parsed.get("comm_error"):
+  exp_pre = step.get("expect_preambles")
+  if exp_pre is not None and parsed["preamble_count"] != exp_pre:
+    return False, f"{parsed['preamble_count']} preambles before the response, expected {exp_pre}"
+  if exp_comm is not None:
+    if parsed["st1"] != exp_comm:
+      return False, f"status 0x{parsed['st1']:02X}, expected communication status 0x{exp_comm:02X}"
+    if parsed["payload"]:
+      return False, f"communication error response with data {_data_text(parsed['payload'])}"
+  elif parsed.get("comm_error"):
     return False, parsed.get("status_text", "communication error")
 
   rc = parsed["st1"]
@@ -939,13 +996,13 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
     exp_rc, info = exp_rc(saved)
     if info:
       infos.append(info)
-  if exp_rc is None and step.get("check") is not None:
-    exp_rc = 0                             # a content check needs a successful reply
+  rej_rc = step.get("reject_rc")
+  if exp_rc is None and rej_rc is None and exp_comm is None:
+    exp_rc = 0
   if exp_rc is not None:
     allowed = list(exp_rc) if isinstance(exp_rc, (list, tuple)) else [exp_rc]
     if rc not in allowed:
       return False, f"RC {rc} ({response_code_text(cmd, rc)}), expected {allowed}"
-  rej_rc = step.get("reject_rc")
   if rej_rc is not None:
     rejected = list(rej_rc) if isinstance(rej_rc, (list, tuple)) else [rej_rc]
     if rc in rejected:
@@ -965,11 +1022,11 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
     if "expect_payload" in step:
       ref = resolve_ref(step["expect_payload"], saved)
       if view != ref:
-        return False, f"data {view.hex(' ')} != expected {ref.hex(' ')}"
+        return False, f"data {_data_text(view)} != expected {_data_text(ref)}"
     if "expect_payload_one_of" in step:
       refs = [resolve_ref(r, saved) for r in step["expect_payload_one_of"]]
       if view not in refs:
-        return False, f"data {view.hex(' ')} matches none of {len(refs)} expected values"
+        return False, f"data {_data_text(view)} matches none of {len(refs)} expected values"
     if "expect_u16" in step:
       e = step["expect_u16"]
       off = e["offset"]
@@ -983,7 +1040,7 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
       deltas = list(deltas) if isinstance(deltas, (list, tuple)) else [deltas]
       if ((val - base) & 0xFFFF) not in [d & 0xFFFF for d in deltas]:
         return False, f"value {val} (0x{val:04X}), expected {base} + {deltas}"
-  except (KeyError, ValueError) as ex:
+  except ValueError as ex:
     return False, str(ex)
 
   check = step.get("check")
@@ -995,7 +1052,10 @@ def evaluate_step(step: dict, raw: bytes, parsed: dict | None, poll_addr: int,
     if msg:
       infos.append(msg)
 
-  reason = f"OK (RC {rc}, status 0x{st2:02X})"
+  if exp_comm is not None:
+    reason = f"OK (communication status 0x{rc:02X}, status 0x{st2:02X})"
+  else:
+    reason = f"OK (RC {rc}, status 0x{st2:02X})"
   if infos:
     reason += INFO_SEP + " ".join(infos)
   return True, reason
@@ -1075,47 +1135,60 @@ class ScenarioRunner(QThread):
     self._steps = steps
     self._unique_id = unique_id
     self._poll_addr = poll_addr
-    self._stop_evt = threading.Event()  # interrupts delays and the exchange in flight
-    self._skip_tests = False            # aborted/cancelled: only restore steps run
-    self._hard_stop = False             # nothing runs any more
+    self._skip_evt = threading.Event()  # aborted/cancelled: only restore steps run
+    self._stop_evt = threading.Event()  # disconnect/close: nothing runs any more
+    self._wake_evt = self._skip_evt     # the one of the two that cuts the current step short
     self._saved = {}
     self._manual_event = threading.Event()
     self._manual_ok = False
 
   def abort(self, restore: bool = True):
-    """Skip the remaining test steps and interrupt the one in flight.
+    """Skip the remaining test steps and cut the one in flight short.
     restore=True: the steps marked "restore" (the scenario's teardown) still
-    run, so the device is not left with test values (e.g. polling address 5).
+    run, with their normal timing, so the device is not left with test values
+    (e.g. polling address 5).
     restore=False (disconnect, window close): stop at once."""
-    self._skip_tests = True
     if not restore:
-      self._hard_stop = True
-    self._stop_evt.set()
+      self._stop_evt.set()
+    self._skip_evt.set()
     self._manual_event.set()
 
   def _sleep(self, seconds: float):
-    """Delay that abort() cuts short."""
+    """Delay that abort() cuts short; in a restore step only abort(restore=False) does."""
     if seconds > 0:
-      self._stop_evt.wait(seconds)
+      self._wake_evt.wait(seconds)
 
   def confirm_manual(self, ok: bool):
     """Called by the GUI when the operator answers a manual step."""
     self._manual_ok = ok
     self._manual_event.set()
 
-  def _exchange(self, frame: bytes) -> tuple[bytes, float]:
+  def _exchange(self, frame: bytes, timeout: float) -> tuple[bytes, float]:
     with self._io_lock:
-      reply, latency_ms, _wire = hart_exchange(self._port, frame, self._timeout,
-                                               stop_evt=self._stop_evt)
+      reply, latency_ms, _wire = hart_exchange(self._port, frame, timeout, stop_evt=self._stop_evt,
+                                               hurry_evt=self._wake_evt)
     return reply, latency_ms
+
+  def _request_data(self, step: dict) -> bytes:
+    """Request data of a step: fixed bytes or taken from saved responses."""
+    if "data_u16" in step:
+      e = step["data_u16"]
+      ref = resolve_ref(e["ref"], self._saved)
+      off = e.get("offset", 0)
+      val = (((ref[off] << 8) | ref[off + 1]) + e.get("delta", 0)) & 0xFFFF
+      return bytes([val >> 8, val & 0xFF])
+    if "data_from" in step:
+      return resolve_ref(step["data_from"], self._saved)
+    return step.get("data", b"")
 
   def _run_manual(self, idx: int, step: dict) -> tuple[bool, str]:
     self._manual_ok = False
     self._manual_event.clear()
-    self.manual_prompt.emit(idx, step["manual"])
-    self._manual_event.wait()
-    if self._skip_tests or not self._manual_ok:
-      self._skip_tests = True           # Cancel: go on with the restore steps only
+    if not self._skip_evt.is_set():     # else clear() may just have hidden an abort()
+      self.manual_prompt.emit(idx, step["manual"])
+      self._manual_event.wait()
+    if self._skip_evt.is_set() or not self._manual_ok:
+      self._skip_evt.set()              # Cancel: go on with the restore steps only
       return False, "cancelled by operator"
     self._sleep(step.get("delay_post", 0.0))
     return True, "confirmed by operator"
@@ -1126,17 +1199,17 @@ class ScenarioRunner(QThread):
 
     restoring = False
     for idx, step in enumerate(self._steps):
-      if self._hard_stop:
+      if self._stop_evt.is_set():
         break
-      if self._skip_tests:
-        if not step.get("restore"):
+      restore = step.get("restore", False)
+      if self._skip_evt.is_set():
+        if not restore:
           continue
         if not restoring:
           restoring = True
-          self._stop_evt.clear()        # restore steps run with their normal timing
-          if self._hard_stop:           # abort(restore=False) came meanwhile
-            break
           self.restoring.emit()
+      self._wake_evt = self._stop_evt if restore else self._skip_evt
+      aborted = self._wake_evt.is_set
 
       label    = step.get("label", f"Step {idx}")
       note     = step.get("note", "")
@@ -1160,29 +1233,21 @@ class ScenarioRunner(QThread):
       step_addr = step.get("_addr", self._poll_addr)
 
       self._sleep(delay_pre)
-      if self._skip_tests and not restoring:
+      if aborted():
         fail_count += 1
         self.step_result.emit(idx, False, "aborted")
         continue
 
       try:
-        data = step.get("data", b"")
-        data_from = step.get("data_from", step.get("_data_from"))
-        if data_from is not None:
-          try:
-            data = resolve_ref(data_from, self._saved)
-          except KeyError:
-            fail_count += 1
-            self.step_result.emit(idx, False,
-              f"no saved value '{data_from}' to send (the earlier read failed)")
-            continue
-        if "data_u16" in step:
-          e = step["data_u16"]
-          ref = resolve_ref(e["ref"], self._saved)
-          off = e.get("offset", 0)
-          val = (((ref[off] << 8) | ref[off + 1]) + e.get("delta", 0)) & 0xFFFF
-          data = bytes([val >> 8, val & 0xFF])
+        try:
+          data = self._request_data(step)
+        except KeyError as ex:
+          fail_count += 1
+          self.step_result.emit(idx, False,
+            f"no saved value '{ex.args[0]}' to send (the earlier read failed)")
+          continue
 
+        frame_opts = {k: step[k] for k in ("delimiter", "expansion") if k in step}
         uid = None
         if use_long:
           uid = BROADCAST_UNIQUE_ID if step.get("broadcast") else self._unique_id
@@ -1190,35 +1255,41 @@ class ScenarioRunner(QThread):
             fail_count += 1
             self.step_result.emit(idx, False, "no unique ID known - run a Cmd0 step first")
             continue
-          frame = build_long_frame(uid, cmd, data, preambles, master)
+          frame = build_long_frame(uid, cmd, data, preambles, master, **frame_opts)
         else:
-          frame = build_short_frame(step_addr, cmd, data, preambles, master)
+          frame = build_short_frame(step_addr, cmd, data, preambles, master, **frame_opts)
 
         if corrupt_cs:
           frame = frame[:-1] + bytes([frame[-1] ^ 0xFF])
 
+        timeout = min(step.get("timeout", self._timeout), self._timeout)
         attempts = 1 + (0 if expect_no_resp else step.get("retries", 0))
         for attempt in range(attempts):
-          raw, latency_ms = self._exchange(frame)
-          if raw or self._stop_evt.is_set():
+          raw, latency_ms = self._exchange(frame, timeout)
+          parsed = parse_response(raw)
+          answered = bool(raw)
+          if restore:                   # repeated until the answer arrives intact
+            answered = bool(parsed and parsed.get("cs_ok"))
+          if answered or aborted():
             break
           if attempt + 1 < attempts:
             self._sleep(step.get("retry_delay", 0.5))
         self.step_done.emit(idx, label, frame, raw, latency_ms)
-        if self._skip_tests and not restoring:
+        if aborted():
           # Interrupted by abort(): the answer (if any) doesn't decide anything
           fail_count += 1
           self.step_result.emit(idx, False, "aborted")
           continue
 
-        parsed = parse_response(raw)
         ok, reason = evaluate_step(step, raw, parsed, self._poll_addr, self._saved,
                                    request_uid=uid)
+        if ok and restore and attempt:
+          reason += (" " if INFO_SEP in reason else INFO_SEP) + f"The request was sent {attempt + 1} times."
         if ok and parsed and parsed.get("ok"):
           if "save_as" in step:
             self._saved[step["save_as"]] = parsed.get("payload", b"")
-          if "_save" in step and parsed.get("st1") == 0:
-            self._saved[step["_save"]] = parsed.get("payload", b"")
+          if "save_status_as" in step:
+            self._saved[step["save_status_as"]] = bytes([parsed["st1"], parsed["st2"]])
           # Learn the long address only from a correctly addressed Cmd0 reply
           if (cmd == 0 and not corrupt_cs and not step.get("broadcast")
               and (use_long or step_addr == self._poll_addr)):
@@ -2276,6 +2347,12 @@ class HartMasterSim(QMainWindow):
           ann_tokens.append("ADR")
           i += 1
 
+      for j in range((delimiter >> 5) & 0x03):       # expansion bytes
+        if i < len(data):
+          raw_tokens.append(f"{data[i]:02X}")
+          ann_tokens.append(f"E{j}")
+          i += 1
+
       if i < len(data):
         raw_tokens.append(f"{data[i]:02X}")
         ann_tokens.append("CMD")
@@ -3072,12 +3149,9 @@ class HartMasterSim(QMainWindow):
       hint = reason
       if reason == "no response":
         hint = "No response - check: baud/parity (1200 8O1), preamble count, address, wiring."
-      elif reason.startswith("got a response") and step_def.get("_corrupt_cs"):
-        hint = ("Slave responded to a frame with a bad checksum.\n"
-                "    Conformant slave must silently discard corrupted frames.")
       elif reason.startswith("got a response"):
-        hint = ("Slave responded to a frame that must be ignored (broadcast/silence expected).\n"
-                "    This causes bus collisions in multi-drop. Check address filtering.")
+        hint = ("Slave responded where silence is expected (see the hint of this step above).\n"
+                "    With several devices on the loop such an answer collides with others.")
       self._scenario_hints.append(f"  ⚠ Step {idx+1}: {hint}\n")
     if ok and INFO_SEP in reason:
       self._scenario_hints.append(f"  ℹ Step {idx+1}: {reason.split(INFO_SEP, 1)[1]}\n")

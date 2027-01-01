@@ -1,8 +1,10 @@
 """In-memory HART 7 field device used to test the simulator offline.
 
-FakeSlave models the Ectron BUOS firmware behaviour that the scenarios check
-(HART 7.3.3 per-master status bits, NV persistence, broadcast rules, C6, C11,
-C12-C22, C38, C42). It also acts as the serial port given to ScenarioRunner.
+FakeSlave models the Ectron BUOS firmware behaviour (V2.37) that the scenarios
+check: HART 7.3.3 per-master status bits, NV persistence, broadcast rules, frame
+delimiters, short-address rule, bad check bytes, C0-C22, C38, C42, C48 and the
+common practice commands. It also acts as the serial port given to ScenarioRunner.
+tests/test_emulator.py runs the same scenarios on the real firmware.
 
 `faults` injects known defects so tests can prove a scenario detects them:
   no_persistence        configuration is lost on reset / power cycle
@@ -26,11 +28,38 @@ C12-C22, C38, C42). It also acts as the serial port given to ScenarioRunner.
   c49_no_rc5            Cmd49 accepts a short request (old BUOS)
   c40_accepted          Cmd34-37/40/43/45-47/51/108/109 acknowledged although
                         the device does not apply them (old BUOS)
+  short_write_stored    a write with too few bytes is stored although RC 5 is returned
+  hart5_revision        Cmd0 reports HART revision 5
+Faults that the HART Test System looks for, with its test:
+  phys_type_dropped     STX with physical layer type 1-3 not answered (DLL002)
+  answers_non_stx       ACK / BACK frames answered like requests (DLL002)
+  embedded_frame_answered  request inside a frame with expansion bytes answered
+                        (DLL003)
+  short_any_cmd         every command answered on a short address (DLL004)
+  bad_check_silent      frame with a bad check byte dropped silently (DLL009/012)
+  bad_check_executed    ... answered with 0x88, but the command was executed
+  bad_check_broadcast   ... answered even on the Broadcast Address
+  lost_preambles        2 response preambles missing (DLL035)
+  late_status           device status built before the command runs, so changes
+                        show one reply late (UAL003C/E, UAL038C)
+  counter_on_same_value a write of the stored value counts as a change (UAL038A)
+  c38_short_accepted    Cmd38 with 1 byte accepted (UAL038B)
+  c38_rc9_with_counter  Cmd38 RC 9 returns the counter (UAL038B)
+  c9_rc30_8_slots       Cmd9 with 9 codes: 8 slots but RC 30 (UAL011A)
+  frozen_timestamp      Cmd9 time stamp does not run (UAL011C)
+  c33_ff_accepted       Cmd33 accepts codes 251 / 255 (CAL033)
+  c48_no_msa            More Status Available never set (UAL048B/C)
+  c48_zero_data         More Status Available set, but Cmd48 has no bit set (UAL048C)
+  c48_short_rc14        Cmd48 with 1-13 bytes: RC 14 with data (UAL048B)
+  c48_confirm_clears_both  confirming Cmd48 clears both masters' bits
+  zero_device_id        no serial number programmed, Device ID 0 (UAL014)
 
 `write_protect=True` makes the device write protected (Cmd15 byte 15 = 1,
-writes return RC 7).
+writes return RC 7). `cond` is Cmd48 byte 0 (device conditions); tests change it
+to simulate a condition change. power_off() / power_on() cut the power; like the
+BUOS, the device then needs a while to notice again that there is no speed signal.
 
-Process data commands (Cmd1/2/3/8/9/14/15/48) return fixed, layout-correct
+Process data commands (Cmd1/2/3/8/9/14/15) return fixed, layout-correct
 values so the Universal Command Conformance scenario can run offline
 (Cmd3: loop current and Device Variables 0-3 as PV-QV).
 
@@ -40,15 +69,29 @@ Cmd34-37, 40, 43, 45-47, 51, 108, 109 not implemented (RC 64).
 """
 import copy
 import struct
+import time
 
 PRIMARY = 0x80
 SECONDARY = 0x40
 ST_CONFIG_CHANGED = 0x40
 ST_COLD_START = 0x20
+ST_MORE_STATUS = 0x10
+ST_LOOP_FIXED = 0x08
+
+COMM_BAD_CHECK_BYTE = 0x88   # communication status: longitudinal parity error
+NO_SPEED_SIGNAL = 0x02       # bit of Cmd48 byte 0 (`cond`)
+C48_LEN = 14
+TICKS_PER_DAY = 24 * 3600 * 32000      # Cmd9 time stamp: 1/32 ms since midnight
 
 EXP_DEV_TYPE = 0xE78B
 DEVICE_ID = bytes([0x01, 0x23, 0x45])
-UNIQUE_ADDR = bytes([(EXP_DEV_TYPE >> 8) & 0x3F, EXP_DEV_TYPE & 0xFF]) + DEVICE_ID
+
+
+def _long_address(device_id):
+  return bytes([(EXP_DEV_TYPE >> 8) & 0x3F, EXP_DEV_TYPE & 0xFF]) + device_id
+
+
+UNIQUE_ADDR = _long_address(DEVICE_ID)
 
 PV_UNITS = 38            # Hz (Common Table 2)
 PV_VALUE = 1234.5
@@ -87,6 +130,22 @@ def _xor(data):
   return cs
 
 
+class VirtualClock:
+  """Stands in for the `time` module of the simulator: waiting costs no real time,
+  and a busy PC cannot turn an immediate answer into a time-out."""
+  def __init__(self):
+    self.now = 0.0
+
+  def perf_counter(self):
+    return self.now
+
+  def sleep(self, seconds):
+    self.now += seconds
+
+  def __getattr__(self, name):
+    return getattr(time, name)
+
+
 def make_gated(slave):
   """Hold the first write until slave.gate is set; slave.entered is set when a
   write is waiting at the gate (lets a test act while a step is in flight)."""
@@ -103,12 +162,18 @@ def make_gated(slave):
 
 
 class FakeSlave:
-  def __init__(self, faults=(), poll_addr=0, echo=False, write_protect=False):
+  def __init__(self, faults=(), poll_addr=0, echo=False, write_protect=False, cond=0):
     """echo: emulate a half-duplex modem that echoes the request on RX
     (True = exact copy, "short" = copy with only 2 preambles)."""
     self.faults = set(faults)
     self.echo = echo
     self.write_protect = write_protect
+    self.cond = cond                    # Cmd48 byte 0
+    self.powered = True
+    self.clock = 0                      # Cmd9 time stamp; one second per frame
+    self.device_id = bytes(3) if "zero_device_id" in self.faults else DEVICE_ID
+    self.unique_addr = _long_address(self.device_id)
+    self.confirmed = {}                 # Cmd48 data last confirmed, per master
     self.default_poll = poll_addr
     self.nv = self._defaults()          # what is in EEPROM
     self.ram = copy.deepcopy(self.nv)
@@ -160,7 +225,16 @@ class FakeSlave:
       self.nv = self._defaults()
     self.ram = copy.deepcopy(self.nv)
     self.cold = PRIMARY | SECONDARY
+    self.confirmed = {}
+    self.cond &= ~NO_SPEED_SIGNAL
     self.rx_buf = b""
+
+  def power_off(self):
+    self.powered = False
+
+  def power_on(self):
+    self.powered = True
+    self.reset(power_cycle=True)
 
   # ------------------------------------------------------------ serial API
   @property
@@ -193,14 +267,25 @@ class FakeSlave:
 
   # -------------------------------------------------------------- protocol
   def _handle(self, frame):
+    if not self.powered:
+      return None
+    self.clock = (self.clock + 32000) % TICKS_PER_DAY
     i = 0
     while i < len(frame) and frame[i] == 0xFF:
       i += 1
     if i < 2 or i >= len(frame):
       return None
     delim = frame[i]
-    if (delim & 0x07) != 0x02:               # only STX requests
+    if delim & 0x60:                         # expansion bytes: the whole frame is dropped
+      inner = frame.find(b"\xff\xff", i)
+      if "embedded_frame_answered" in self.faults and inner >= 0:
+        return self._handle(frame[inner:])
       return None
+    if delim & 0x18 and "phys_type_dropped" in self.faults:
+      return None
+    if (delim & 0x07) != 0x02:               # only STX requests
+      if "answers_non_stx" not in self.faults or (delim & 0x07) not in (0x01, 0x06):
+        return None
     is_long = bool(delim & 0x80)
     alen = 5 if is_long else 1
     addr = frame[i + 1:i + 1 + alen]
@@ -208,8 +293,9 @@ class FakeSlave:
     n = frame[i + 2 + alen]
     data = frame[i + 3 + alen:i + 3 + alen + n]
     cs = frame[i + 3 + alen + n] if i + 3 + alen + n < len(frame) else None
-    if cs != _xor(frame[i:i + 3 + alen + n]):
-      return None                            # bad checksum: silently discard
+    bad_check = cs != _xor(frame[i:i + 3 + alen + n])
+    if bad_check and "bad_check_silent" in self.faults:
+      return None
     master = PRIMARY if addr[0] & 0x80 else SECONDARY
 
     broadcast = False
@@ -219,31 +305,44 @@ class FakeSlave:
         broadcast = True
         if cmd not in (11, 21) and "broadcast_any_cmd" not in self.faults:
           return None
-      elif a != UNIQUE_ADDR:
+        if bad_check and "bad_check_broadcast" not in self.faults:
+          return None                        # every device on the loop would answer
+      elif a != self.unique_addr:
         return None
-    elif (addr[0] & 0x3F) != self.ram["poll"]:
-      return None
+    else:
+      if (addr[0] & 0x3F) != self.ram["poll"] or self.ram["poll"] == 63:
+        return None
+      if cmd != 0 and "short_any_cmd" not in self.faults:
+        return None                          # only Cmd0 has a short address
 
     if "wrong_master_bit" in self.faults:
       mbit = 0x80
     else:
       mbit = 0x80 if master == PRIMARY else 0x00
     if is_long:
-      raddr = bytes([mbit]) + bytes(4) if broadcast else bytes([mbit | UNIQUE_ADDR[0]]) + UNIQUE_ADDR[1:]
+      raddr = (bytes([mbit]) + bytes(4) if broadcast
+               else bytes([mbit | self.unique_addr[0]]) + self.unique_addr[1:])
     else:
       raddr = bytes([mbit | self.ram["poll"]])   # address of the request
 
-    status_after = cmd in (11, 21, 38)
-    status = None if status_after else self._status(master)
-    body = self._command(cmd, data, master)
-    self.log.append((cmd, body is not None))
-    if body is None:
-      return None
-    rc, payload = body
-    if status_after:
-      status = self._status(master)
+    if bad_check:
+      if "bad_check_executed" in self.faults:
+        self._command(cmd, data, master)
+      rc, payload, status = COMM_BAD_CHECK_BYTE, b"", self._status(master, served=False)
+    else:
+      status = None
+      if "late_status" in self.faults and cmd not in (11, 21, 38):
+        status = self._status(master)
+      body = self._command(cmd, data, master)
+      self.log.append((cmd, body is not None))
+      if body is None:
+        return None
+      rc, payload = body
+      if status is None:
+        status = self._status(master)
     out = bytes([0x86 if is_long else 0x06]) + raddr + bytes([cmd, len(payload) + 2, rc, status]) + payload
-    resp = bytes([0xFF] * 5) + out + bytes([_xor(out)])
+    preambles = self.ram["pre"] - (2 if "lost_preambles" in self.faults else 0)
+    resp = bytes([0xFF] * preambles) + out + bytes([_xor(out)])
     if cmd == 42 and rc == 0:
       self._after_c42()
     return resp
@@ -251,16 +350,19 @@ class FakeSlave:
   def _after_c42(self):
     self.reset()
 
-  def _status(self, master):
+  def _status(self, master, served=True):
+    """Device status byte. served: a real response, so Cold Start is reset."""
     st = 0
     if "shared_cold_start" in self.faults:
       if self.cold:
         st |= ST_COLD_START
-      self.cold = 0
+      if served:
+        self.cold = 0
     elif "no_cold_start" not in self.faults:
       if self.cold & master:
         st |= ST_COLD_START
-      self.cold &= ~master
+      if served:
+        self.cold &= ~master
     flag = self.ram["ccflag"]
     if "shared_config_flag" in self.faults:
       if flag:
@@ -268,12 +370,19 @@ class FakeSlave:
     elif flag & master:
       st |= ST_CONFIG_CHANGED
     if self.ram["loop"] == 0:
-      st |= 0x08
+      st |= ST_LOOP_FIXED
+    if "c48_no_msa" not in self.faults:
+      if self.confirmed.get(master, bytes(C48_LEN)) != self._c48_data():
+        st |= ST_MORE_STATUS
     return st
+
+  def _c48_data(self):
+    return bytes([self.cond]) + bytes(C48_LEN - 1)
 
   def _c0_data(self):
     r = self.ram
-    return bytes([254, EXP_DEV_TYPE >> 8, EXP_DEV_TYPE & 0xFF, 5, 7, 7, 26, (5 << 3), 0]) + DEVICE_ID + \
+    revision = 5 if "hart5_revision" in self.faults else 7
+    return bytes([254, EXP_DEV_TYPE >> 8, EXP_DEV_TYPE & 0xFF, 5, revision, 7, 26, (5 << 3), 0]) + self.device_id + \
       bytes([r["pre"], 3, r["ccc"] >> 8, r["ccc"] & 0xFF, 0, 0x61, 0xF6, 0x61, 0xF6, 1])
 
   def _write(self, data, need, apply):
@@ -282,10 +391,18 @@ class FakeSlave:
     if len(data) < need:
       if "counter_on_rc5" in self.faults:
         self._config_change()
+      if "short_write_stored" in self.faults:
+        apply((bytes(data) + bytes(need))[:need])
       return 5, b""
-    apply(data[:need])
-    self._config_change()
+    self._apply(lambda: apply(data[:need]))
     return 0, bytes(data[:need])
+
+  def _apply(self, change):
+    """Run a write; only a real change is a configuration change."""
+    before = copy.deepcopy(self.ram)
+    change()
+    if self.ram != before or "counter_on_same_value" in self.faults:
+      self._config_change()
 
   def _command(self, cmd, data, master):
     r = self.ram
@@ -301,18 +418,23 @@ class FakeSlave:
     if cmd == 8:
       return 0, bytes([CLASS[n] for n in range(4)])
     if cmd == 9:
-      if not 1 <= len(data) <= 8:
+      if not data:
         return 5, b""
+      codes = data[:8]                         # further codes are extra bytes
+      if 251 in codes or 255 in codes:
+        return 2, b""
       slot_len = 7 if "cmd9_no_timestamp_pad" in self.faults else 8
       out = bytes([0])
-      for code in data:
+      for code in codes:
         dv = _dv(code)
         if dv:
           slot = bytes([code, _cls(code), dv[0]]) + _f(dv[1]) + bytes([0xC0])
         else:
           slot = bytes([code, 0, 250]) + NAN + bytes([0x30])
         out += slot[:slot_len]
-      return 0, out + bytes(4)                 # + timestamp
+      ticks = 0 if "frozen_timestamp" in self.faults else self.clock
+      rc = 30 if len(data) > 8 and "c9_rc30_8_slots" in self.faults else 0
+      return rc, out + ticks.to_bytes(4, "big")
     if cmd == 14:
       return 0, r["tsn"] + bytes([PV_UNITS]) + _f(30000.0) + _f(0.0) + _f(1.0)
     if cmd == 15:
@@ -321,7 +443,15 @@ class FakeSlave:
     if cmd == 48:
       if "missing_cmd48" in self.faults:
         return 64, b""
-      return 0, bytes(9)
+      now = bytes(C48_LEN) if "c48_zero_data" in self.faults else self._c48_data()
+      if 0 < len(data) < C48_LEN and "c48_short_rc14" not in self.faults:
+        return 5, b""
+      if data and bytes(data[:C48_LEN]) != now:
+        return 14, now                         # warning: status bytes mismatch
+      if data:
+        for m in (PRIMARY, SECONDARY) if "c48_confirm_clears_both" in self.faults else (master,):
+          self.confirmed[m] = self._c48_data()
+      return 0, now
     if cmd == 6:
       if self.write_protect and "wp_not_enforced" not in self.faults:
         return 7, b""
@@ -332,8 +462,7 @@ class FakeSlave:
         return 2, b""
       if mode > 1:
         return 12, b""
-      r["poll"], r["loop"] = data[0], mode
-      self._config_change()
+      self._apply(lambda: r.update(poll=data[0], loop=mode))
       return 0, bytes([data[0], mode])
     if cmd == 7:
       return 0, bytes([r["poll"], r["loop"]])
@@ -362,9 +491,11 @@ class FakeSlave:
       return self._write(data, 32, lambda d: r.__setitem__("long_tag", bytes(d)))
     if cmd == 38:
       ccc = bytes([r["ccc"] >> 8, r["ccc"] & 0xFF])
+      if len(data) == 1 and "c38_short_accepted" not in self.faults:
+        return 5, b""
       if len(data) >= 2 and "c38_no_counter_check" not in self.faults:
         if ((data[0] << 8) | data[1]) != r["ccc"]:
-          return 9, ccc
+          return 9, ccc if "c38_rc9_with_counter" in self.faults else b""
       if r["ccflag"] & (PRIMARY if master == PRIMARY else SECONDARY):
         if "c38_clears_both" in self.faults:
           r["ccflag"] = 0
@@ -382,6 +513,8 @@ class FakeSlave:
       if not data and "c33_no_rc5" not in self.faults:
         return 5, b""
       codes = list(data[:4])
+      if (251 in codes or 255 in codes) and "c33_ff_accepted" not in self.faults:
+        return 2, b""
       if "c33_always_4_slots" in self.faults:
         codes = (codes + [0xCC] * 4)[:4]       # stale bytes, like the old firmware
       out = b""
