@@ -16,8 +16,8 @@
 #             expect_payload, expect_payload_one_of, payload_slice, expect_u16,
 #             check, expect_no_response, expect_comm_error, expect_preambles
 #   saving:   save_as, save_status_as
-#   request:  data_from, data_u16, broadcast, delimiter, expansion, timeout,
-#             retries, retry_delay, _addr, _corrupt_cs
+#   request:  data_from, data_u16, broadcast, delimiter, expansion, frame,
+#             timeout, retries, retry_delay, _addr, _corrupt_cs
 #   operator: manual, restore (still runs after ABORT / operator Cancel, see
 #             RESTORE_FROM). A scenario with "manual_only" needs an operator and
 #             is skipped by RUN ALL.
@@ -83,11 +83,23 @@ def _other(name, value):
   return ref
 
 
-def _if_known(name, value):
-  """Request data `value`, sent only if the device's own value was saved as `name`."""
+def _if_known(own, value):
+  """Request data `value`, sent only if the device's own value is known: `own` is the name
+  of the saved answer, or a ref that raises KeyError if the value is not in it."""
   def ref(saved):
-    saved[name]
+    own(saved) if callable(own) else saved[own]
     return value
+  return ref
+
+
+def _own_preambles(name):
+  """Number of response preambles in the Cmd0 answer saved as `name` (byte 12). Not known if
+  the device does not tell it (HART 5) or if Cmd59 could not set it again (valid: 5-20)."""
+  def ref(saved):
+    own = saved[name][12:13]
+    if not own or not 5 <= own[0] <= 20:
+      raise KeyError("response preambles, Cmd0 byte 12")
+    return own
   return ref
 
 
@@ -657,7 +669,8 @@ def _chk_status_kept(bit, name, key):
 
 def _cp_steps():
   tsn = _other("orig14", CP_TSN)
-  preambles = functools.partial(_if_known, "c0_before")
+  own_preambles = _own_preambles("c0_before")
+  preambles = functools.partial(_if_known, own_preambles)
   steps = [
     _discover(),
     _s("[Setup] Cmd0 - counter, preambles", 0, expect_rc=0, save_as="c0_before"),
@@ -728,8 +741,8 @@ def _cp_steps():
        expect_rc=0, expect_payload=("orig14", 0, 3)),
     _s("[Restore] Cmd44 - original PV units", 44, data_from=("c1", 0, 1), expect_rc=0,
        expect_payload=("c1", 0, 1), note="Only a change if the device has accepted other units."),
-    _s("[Restore] Cmd59 - original response preambles", 59, data_from=("c0_before", 12, 13),
-       expect_rc=0, expect_payload=("c0_before", 12, 13)),
+    _s("[Restore] Cmd59 - original response preambles", 59, data_from=own_preambles,
+       expect_rc=0, expect_payload=own_preambles),
     _s("[Restore] Cmd38 primary - clear Config Changed", 38, expect_rc=0),
     _s("[Restore] Cmd38 secondary - clear Config Changed", 38, master="secondary",
        expect_rc=0, delay_post=NV_SAVE_WAIT_S),
@@ -740,92 +753,255 @@ def _cp_steps():
 # ---------------------------------------------------------------------------
 # Scenario 21: data link layer (HART Test System, DLL tests)
 # ---------------------------------------------------------------------------
-LONG_ACK = 0x86
+STX, LONG_STX, LONG_BACK, LONG_ACK = 0x02, 0x82, 0x81, 0x86
 FRAME_TYPES = {1: "BACK", 2: "STX", 6: "ACK"}      # delimiter bits 2-0
-STX = 2
+PRIMARY, BURST = 0x80, 0x40                        # bits 7 and 6 of the first address byte
 
 
-def _embedded_request(saved):
-  """A complete, valid Cmd0 request to this device, to be hidden in the data of
-  another frame (DLL003)."""
+def _xor(data):
+  return functools.reduce(operator.xor, data)
+
+
+# Addresses, from the identity of the device (Cmd0, "c0") and its polling address (Cmd7, "orig7")
+
+def _own(saved, flags=PRIMARY):
   c0 = saved["c0"]
-  body = bytes([0x82, 0x80 | c0[1] & 0x3F, c0[2]]) + c0[9:12] + b"\x00\x00"
-  return b"\xff" * 6 + body + bytes([functools.reduce(operator.xor, body)])
+  return bytes([flags | c0[1] & 0x3F, c0[2]]) + c0[9:12]
+
+
+def _neighbour(saved):
+  """Long address of the same type of device with another serial number."""
+  own = _own(saved)
+  return own[:-1] + bytes([own[-1] ^ 1])
+
+
+def _wrong_byte(i):
+  """The device's long address with byte `i` one too high."""
+  def ref(saved):
+    own = bytearray(_own(saved))
+    own[i] = own[i] + 1 & 0xFF if i else PRIMARY | own[0] + 1 & 0x3F
+    return bytes(own)
+  return ref
+
+
+def _polling(flags=PRIMARY, change=0):
+  """The device's polling address; change=1: that of a neighbour."""
+  return lambda saved: bytes([flags | saved["orig7"][0] ^ change])
+
+
+def _frame(address, cmd, data=b"", delimiter=LONG_STX, preambles=5, lead=b"", byte_count=None):
+  """A step's "frame": other bytes (`lead`) and preambles in front of a frame with a correct
+  check byte. address, data: bytes or callable(saved); byte_count: instead of the true one."""
+  def ref(saved):
+    addr, payload = (x(saved) if callable(x) else x for x in (address, data))
+    body = bytes([delimiter]) + addr + bytes([cmd, len(payload) if byte_count is None else byte_count]) + payload
+    return lead + b"\xff" * preambles + body + bytes([_xor(body)])
+  return ref
+
+
+# A complete request to this device, to be hidden in the data of another frame
+HIDDEN_REQUEST = _frame(_own, 0)
+
+
+def _count_too_small(saved):
+  """Cmd1 with 2 data bytes and byte count 1: the second one is where the device expects
+  the check byte, and is never the right one."""
+  head = bytes([LONG_STX]) + _own(saved) + b"\x01\x01\x00"
+  return b"\xff" * 5 + head + bytes([_xor(head) ^ 0x55, 0x55])
+
+
+def _chk_no_burst_bit(parsed, saved):
+  return not parsed["is_burst"], "burst bit set in the answer" if parsed["is_burst"] else ""
+
+
+def _chk_no_dribble(parsed, saved):
+  extra = parsed["trailing"]
+  return not extra, f"after the check byte: {extra.hex(' ')}" if extra else ""
 
 
 def _dll_steps():
   step = functools.partial(_s, delay_pre=0.1, delay_post=0.0)
-  silent = {"expect_no_response": True, "timeout": SILENCE_S}
-  bad_check = {"_corrupt_cs": True, "expect_comm_error": COMM_BAD_CHECK_BYTE}
+  silent = functools.partial(step, expect_no_response=True, timeout=SILENCE_S)
+  answered = functools.partial(step, expect_rc=0)
+  bad_check = functools.partial(step, _corrupt_cs=True, expect_comm_error=COMM_BAD_CHECK_BYTE)
+
+  def still_answers(test):
+    return answered(f"[{test}] Cmd1 - answered again", 1,
+                    note="What had to be ignored must not disturb the next request.")
+
+  def each_followed(test, steps):
+    """The tester sends a normal Cmd1 after each of these frames."""
+    return [st for ignored in steps for st in (ignored, still_answers(test))]
+
   S = [
     dict(_discover(), save_as="c0"),
-    step("[Setup] Cmd12 - original message", 12, expect_rc=0, save_as="orig12"),
-    step("[Setup] Cmd13 - own tag", 13, expect_rc=0, save_as="orig13"),
+    answered("[Setup] Cmd7 - polling address", 7, save_as="orig7"),
+    answered("[Setup] Cmd12 - original message", 12, save_as="orig12"),
+    answered("[Setup] Cmd13 - own tag", 13, save_as="orig13"),
   ]
 
-  # ---- DLL002: all frame types (bits 2-0) and physical layer types (bits 4-3) ----
+  # ---- DLL001: preambles ----
+  for n in (5, 29):
+    S += [answered(f"[DLL001A] Cmd0 short, {n} preambles - answered", 0, use_long=False, preambles=n),
+          answered(f"[DLL001A] Cmd1 long, {n} preambles - answered", 1, preambles=n)]
+  S += each_followed("DLL001C", [
+    silent(f"[DLL001C] {n} preamble{'s'[n:]} after {lead} - silent", 1,
+           frame=_frame(_own, 1, preambles=n, lead=bytes.fromhex(lead)),
+           note="A frame starts with at least 2 preambles.")
+    for lead in ("F0 3F CF", "F0 3F 30") for n in (0, 1)])
+  S += each_followed("DLL001D", [
+    silent(f"[DLL001D] {n} preambles, then {bad} - silent", 1,
+           frame=_frame(_own, 1, preambles=0, lead=b"\xff" * n + bytes.fromhex(bad)),
+           note="After a damaged byte the preambles are counted from the beginning.")
+    for n in (3, 4) for bad in ("07", "07 FF", "87", "87 FF")])
+  damaged = b"\xff\xff\xff\x07"
+  S += [
+    answered("[DLL001E] Cmd0 short, 07 and 2 preambles - answered", 0, use_long=False,
+             frame=_frame(_polling(), 0, delimiter=STX, preambles=2, lead=damaged),
+             note="2 good preambles after the damaged byte are enough."),
+    answered("[DLL001E] Cmd1 long, secondary master, 07 and 2 preambles - answered", 1, master="secondary",
+             frame=_frame(functools.partial(_own, flags=0), 1, preambles=2, lead=damaged)),
+  ]
+  S += each_followed("DLL001F", [
+    silent(f"[DLL001F] five bytes {value:02X} instead of preambles - silent", 1,
+           frame=_frame(_own, 1, preambles=0, lead=bytes([value] * 5)), note="Only 0xFF is a preamble.")
+    for value in (0x00, 0xFE, 0xFD, 0xFB, 0xF7, 0xEF, 0xDF, 0xBF, 0x7F)])
+
+  # ---- DLL002: frame type (bits 2-0), physical layer type (4-3), expansion bytes (6-5) ----
   for is_long in (False, True):
-    for phys in range(4):
-      for ftype in range(8):
-        delimiter = is_long << 7 | phys << 3 | ftype
-        name = (f"[DLL002] delimiter 0x{delimiter:02X} ({'long' if is_long else 'short'} "
-                f"{FRAME_TYPES.get(ftype, 'reserved type')})")
-        if ftype == STX:
-          S.append(step(name + " - answered", 0, use_long=is_long, delimiter=delimiter, expect_rc=0,
-                        note="A request is answered whatever the physical layer type (bits 4-3)."))
-        else:
-          # frames of a slave carry a response code and a device status
-          data = bytes(2) if ftype in FRAME_TYPES else b""
-          S.append(step(name + " - silent", 0, data, use_long=is_long, delimiter=delimiter,
-                        note="Not a request: a field device answers only STX frames.", **silent))
+    for n_exp in range(4):
+      for phys in range(4):
+        for ftype in range(8) if n_exp == 0 else [STX]:
+          kw = {"use_long": is_long, "delimiter": is_long << 7 | phys << 3 | ftype}
+          name = (f"[DLL002] delimiter 0x{kw['delimiter'] | n_exp << 5:02X} ({'long' if is_long else 'short'} "
+                  f"{FRAME_TYPES.get(ftype, 'reserved type')}")
+          if n_exp:
+            S.append(silent(f"{name}, {n_exp} expansion byte{'s'[:n_exp - 1]}) - silent", 0,
+                            expansion=bytes(n_exp), note="A request with expansion bytes is ignored.", **kw))
+          elif ftype == STX:
+            S.append(answered(name + ") - answered", 0,
+                              note="A request is answered whatever the physical layer type (bits 4-3).", **kw))
+          else:
+            # frames of a slave carry a response code and a device status
+            S.append(silent(name + ") - silent", 0, bytes(2) if ftype in FRAME_TYPES else b"",
+                            note="Not a request: a field device answers only STX frames.", **kw))
 
   # ---- DLL003 ----
   for n in (1, 2, 3):
-    S.append(step(f"[DLL003] request hidden in a frame with {n} expansion byte{'s'[:n - 1]} - silent", 0,
-                  data_from=_embedded_request, delimiter=LONG_ACK, expansion=bytes(n),
-                  note="The data looks like preambles and a request to this device. The device must read "
-                       "the outer frame to its end and ignore all of it.", **silent))
+    S.append(silent(f"[DLL003] request hidden in a frame with {n} expansion byte{'s'[:n - 1]} - silent", 0,
+                    frame=_frame(lambda saved, n=n: _neighbour(saved) + bytes(n), 0, HIDDEN_REQUEST, LONG_ACK | n << 5),
+                    note="A frame of another device; its data looks like preambles and a request to this one. "
+                         "The device must read the frame to its end and ignore all of it."))
+  S.append(still_answers("DLL003"))
 
-  # ---- DLL004 ----
-  for cmd in (1, 2, 3, 20, 109):
-    S.append(step(f"[DLL004] Cmd{cmd} on the short address - silent", cmd, use_long=False,
-                  note="Cmd0 is the only command answered on a short (polling) address.", **silent))
+  # ---- DLL004 to DLL007: addresses ----
+  S += each_followed("DLL004", [
+    silent(f"[DLL004] Cmd{cmd} on the short address - silent", cmd, use_long=False, **kw,
+           note="Cmd0 is the only command answered on a short (polling) address.")
+    for cmd, kw in ((1, {}), (2, {}), (3, {}), (11, {"data_from": ("orig13", 0, 6)}), (20, {}), (109, {}),
+                    (255, {}))])
+  S += [answered(f"[DLL005] Cmd0 {'long' if is_long else 'short'}, {master} master - its master bit returned", 0,
+                 use_long=is_long, master=master)
+        for is_long in (False, True) for master in ("primary", "secondary")]
+  burst_note = "A master never sets this bit; the device answers and does not return it."
   S += [
-    step("[DLL004] Cmd0 on the short address - answered", 0, use_long=False, expect_rc=0),
+    answered("[DLL006] Cmd0 short with the burst bit - answered without it", 0, use_long=False, master="secondary",
+             frame=_frame(_polling(BURST), 0, delimiter=STX), check=_chk_no_burst_bit, note=burst_note),
+    answered("[DLL006] Cmd0 long with the burst bit - answered without it", 0,
+             frame=_frame(functools.partial(_own, flags=PRIMARY | BURST), 0), check=_chk_no_burst_bit,
+             note=burst_note),
+  ]
+  S += [silent(f"[DLL007] Cmd1, byte {i} of the long address wrong - silent", 1, frame=_frame(_wrong_byte(i), 1))
+        for i in range(5)]
+  S.append(still_answers("DLL007"))
 
-    # ---- DLL009 / DLL012: bad check byte ----
-    step("[DLL009/012] Cmd0 short, bad check byte", 0, use_long=False,
-         note="Communication status 0x88 (longitudinal parity error), no data.", **bad_check),
-    step("[DLL009/012] Cmd0 long, bad check byte", 0, **bad_check),
-    step("[DLL009/012] Cmd0 long, bad check byte, secondary master", 0, master="secondary", **bad_check),
-    step("[DLL009/012] Cmd17 write message, bad check byte", 17, data_from=W_MSG, **bad_check),
-    step("[DLL009/012] Cmd12 - message was not written", 12, expect_rc=0, expect_payload="orig12",
-         note="A command with a communication error must not be executed."),
-    step("[DLL009/012] Cmd11 broadcast, own tag, bad check byte - silent", 11,
-         data_from=("orig13", 0, 6), broadcast=True, _corrupt_cs=True,
-         note="The tag cannot be trusted: every device on the loop would answer.", **silent),
-    step("[DLL009/012] Cmd0 - answered again", 0, expect_rc=0),
+  # ---- DLL009, DLL012, DLL014: byte count, check byte, more data than needed ----
+  for n in (1, 10):
+    S += [silent(f"[DLL009] byte count {n} too high - silent", 1, frame=_frame(_own, 1, byte_count=n),
+                 note="The rest never comes: the device drops the frame after the gap."),
+          still_answers("DLL009")]
+  S += [
+    step("[DLL009] byte count 1 too low - bad check byte", 1, frame=_count_too_small,
+         expect_comm_error=COMM_BAD_CHECK_BYTE, note="A data byte is in the place of the check byte: status 0x88."),
+    still_answers("DLL009"),
+    bad_check("[DLL012] Cmd0 short, bad check byte", 0, use_long=False,
+              note="Communication status 0x88 (longitudinal parity error), no data."),
+    bad_check("[DLL012] Cmd0 long, bad check byte", 0),
+    bad_check("[DLL012] Cmd0 long, bad check byte, secondary master", 0, master="secondary"),
+    bad_check("[DLL012] Cmd3 long, bad check byte", 3),
+    bad_check("[DLL012] Cmd17 write message, bad check byte", 17, data_from=W_MSG),
+    answered("[DLL012] Cmd12 - message was not written", 12, expect_payload="orig12",
+             note="A command with a communication error must not be executed."),
+    silent("[DLL012] Cmd11 broadcast, own tag, bad check byte - silent", 11, data_from=("orig13", 0, 6),
+           broadcast=True, _corrupt_cs=True,
+           note="The tag cannot be trusted: every device on the loop would answer."),
+    answered("[DLL012] Cmd0 - answered again", 0),
+  ]
+  S += [answered(f"[DLL014] Cmd{cmd} with {n} data byte{'s' * (n > 1)} too many - answered", cmd, bytes(n),
+                 use_long=cmd != 0, check=check, note="Data that a command does not need is ignored.")
+        for cmd, n, check in ((0, 1, _chk_same_id("c0")), (0, 35, _chk_same_id("c0")),
+                              (3, 1, _chk_len(9, 14, 19, 24)), (3, 31, _chk_len(9, 14, 19, 24)))]
+
+  # ---- DLL015, DLL041: frames of others on the loop ----
+  hidden = "The data holds preambles and a request to this device: part of the data, no request."
+  S += [
+    silent("[DLL015] Cmd3 to another device, request in its data - silent", 0,
+           frame=_frame(_neighbour, 3, HIDDEN_REQUEST), note=hidden),
+    silent("[DLL015] Cmd0 to another polling address, request in its data - silent", 0, use_long=False,
+           frame=_frame(_polling(change=1), 0, HIDDEN_REQUEST, STX), note=hidden),
+    silent("[DLL015] answer of another device, request in its data - silent", 0,
+           frame=_frame(_neighbour, 3, HIDDEN_REQUEST, LONG_ACK), note=hidden),
+    answered("[DLL015] Cmd3 to this device, request in its data - Cmd3 answered", 3,
+             frame=_frame(_own, 3, HIDDEN_REQUEST), note=hidden),
+    still_answers("DLL015"),
+    silent("[DLL041] answer and burst frame of other devices without a gap - silent", 1,
+           frame=lambda saved: (_frame(_neighbour, 1, bytes(7), LONG_ACK)(saved)
+                                + _frame(b"\xff\xff\xe7\x8b\x00", 1, bytes(7), LONG_BACK)(saved))),
+    still_answers("DLL041"),
   ]
 
+  # ---- DLL020 ----
+  S += [answered(f"[DLL020] Cmd{cmd} {'long' if is_long else 'short'} - no byte after the check byte", cmd,
+                 use_long=is_long, check=_chk_no_dribble,
+                 note="One more: from the device, or from the modem of this PC when the carrier ends.")
+        for cmd, is_long in ((0, True), (0, False), (3, True), (12, True), (13, True))]
+
+  # ---- DLL032 ----
+  S.append(answered("[DLL032] Cmd0 secondary, own polling address - answered", 0, use_long=False, master="secondary"))
+  S += [silent(f"[DLL032] Cmd0 secondary, {bits} of the polling address changed - silent", 0, use_long=False,
+               master="secondary", frame=_frame(_polling(0, change), 0, delimiter=STX),
+               note="Only the device's own polling address is answered.")
+        for bits, change in [*((f"bit {n}", 1 << n) for n in range(6)), ("all bits", 63)]]
+
   # ---- DLL035 ----
-  for n in (5, 10, 18):
-    S += [
-      step(f"[DLL035] Cmd59 - {n} response preambles", 59, data_from=_if_known("c0", bytes([n])), expect_rc=0,
-           expect_payload=bytes([n])),
-      step(f"[DLL035] Cmd0 - {n} preambles received", 0, expect_rc=0, expect_preambles=n,
-           payload_slice=(12, 13), expect_payload=bytes([n]),
-           note="Fewer: the first ones are lost, in the device while its carrier is still starting "
-                "or in the modem of this PC."),
-    ]
+  own_preambles = _own_preambles("c0")
+
+  def set_preambles(n):
+    return answered(f"[DLL035] Cmd59 - {n} preambles", 59, data_from=_if_known(own_preambles, bytes([n])),
+                    expect_payload=bytes([n]))
+
+  def refused(n, rc, setting):
+    return [step(f"[DLL035] Cmd59 - {n} preamble{'s' * (n > 1)}, refused", 59,
+                 data_from=_if_known(own_preambles, bytes([n])), expect_rc=rc, expect_payload=b""),
+            answered(f"[DLL035] Cmd0 - still {setting} preambles", 0, expect_preambles=setting,
+                     payload_slice=(12, 13), expect_payload=bytes([setting]))]
+
+  for n in (5, 10, 18, 20):
+    S.append(set_preambles(n))
+    S += [answered(f"[DLL035] Cmd3 - {n} preambles, answer {k} of 10", 3, expect_preambles=n,
+                   note="Fewer: the first ones are lost, in the device while its carrier is still starting or in "
+                        "the modem of this PC. More: a false 0xFF received after the request has joined them.")
+          for k in range(1, 11)]
+    S += refused(1, 4, 5) if n == 5 else refused(21, 3, 20) if n == 20 else []
 
   S += [
-    step("[Restore] Cmd59 - original response preambles", 59, data_from=("c0", 12, 13), expect_rc=0,
-         expect_payload=("c0", 12, 13)),
-    step("[Restore] Cmd17 - original message", 17, data_from="orig12", expect_rc=0,
-         expect_payload="orig12", note="Only a change if the frame with the bad check byte was executed."),
-    step("[Restore] Cmd38 primary - clear Config Changed", 38, expect_rc=0),
-    step("[Restore] Cmd38 secondary - clear Config Changed", 38, master="secondary", expect_rc=0,
-         delay_post=NV_SAVE_WAIT_S),
+    answered("[Restore] Cmd59 - original response preambles", 59, data_from=own_preambles,
+             expect_payload=own_preambles),
+    answered("[Restore] Cmd17 - original message", 17, data_from="orig12", expect_payload="orig12",
+             note="Only a change if the frame with the bad check byte was executed."),
+    answered("[Restore] Cmd38 primary - clear Config Changed", 38),
+    answered("[Restore] Cmd38 secondary - clear Config Changed", 38, master="secondary",
+             delay_post=NV_SAVE_WAIT_S),
   ]
   return S
 
@@ -1264,7 +1440,7 @@ SCENARIOS = {
       "Sends 3 frames with corrupted checksums, then a valid Cmd0.\n"
       "Slave must:\n"
       "  • Answer a bad-CheckSum frame with communication status 0x88\n"
-      "    (longitudinal parity error) and no data (DLL009/DLL012)\n"
+      "    (longitudinal parity error) and no data (DLL012)\n"
       "  • Recover and respond to the valid frame\n"
       "Diagnoses: slave drops the bad frame silently, answers it as if it were\n"
       "           valid, or locks up after it. More cases: scenario 21."
@@ -1742,18 +1918,18 @@ SCENARIOS = {
     "steps": _cp_steps()
   },
 
-  "21 - Data Link Layer (DLL002/003/004/009/012/035)": {
+  "21 - Data Link Layer Conformance (DLL001-DLL041)": {
     "description": (
-      "Data link layer checks of the HART Test System (KIT-192):\n"
-      "• DLL002: all 64 delimiters without expansion bytes; only requests (STX)\n"
-      "  are answered, with any physical layer type\n"
-      "• DLL003: a request hidden in a frame with 1-3 expansion bytes: silence\n"
-      "• DLL004: only Cmd0 is answered on the short address\n"
-      "• DLL009/012: bad check byte: status 0x88, not executed, silence on broadcast\n"
-      "• DLL035: 5, 10 and 18 response preambles (Cmd59) really arrive\n"
-      "Not covered: parity / framing errors inside a frame (DLL010/011), burst mode,\n"
-      "requests to the long address of another device. Reply times: tab Timing / Stats.\n"
-      "Sends unusual frames: only this device on the loop. Restores the preambles."
+      "Data link layer checks of the HART Test System (KIT-192), about 3 minutes:\n"
+      "• DLL001: 5 to 29 preambles are answered, fewer than 2 good ones are not\n"
+      "• DLL002: only requests (STX) without expansion bytes are answered\n"
+      "• DLL003/015/041: frames of other devices are not, even with a request inside\n"
+      "• DLL004-007/032: short address only for Cmd0, master and burst bit, other addresses\n"
+      "• DLL009/012/014: wrong byte count; bad check byte: 0x88, not executed; extra data\n"
+      "• DLL020/035: no byte after the check byte; 5, 10, 18, 20 response preambles (Cmd59)\n"
+      "Not covered: parity, framing errors and gaps (DLL010/011/018), burst mode, stress\n"
+      "test (DLL039). Reply times: tab Timing / Stats. Restores the preambles.\n"
+      "Sends unusual frames: only this device on the loop."
     ),
     "steps": _dll_steps()
   },
@@ -1795,8 +1971,9 @@ SCENARIOS = {
 # Teardown of the scenarios that write to the device: from this step on, every
 # step is marked "restore" and still runs after ABORT or an operator Cancel
 # (ScenarioRunner then skips only the remaining test steps), so the device is
-# not left with test values such as polling address 5. One lost frame must not
-# do that either: a restore request is repeated until it is answered.
+# not left with test values such as polling address 5. A lost frame must not do
+# that either: a restore request without an intact answer is sent again, twice at
+# most (the first one 20 times if the power may still be off). Then the step fails.
 RESTORE_FROM = {
   "11": "Cmd17 - restore message",
   "12": "Cmd18 - restore tag/descriptor/date",

@@ -20,7 +20,7 @@
     "18 - NV Persistence across Power Cycle (manual)",
     "19 - NV Persistence of Polling Address (Cmd6, manual)",
     "20 - Common Practice Command Conformance (BUOS)",
-    "21 - Data Link Layer (DLL002/003/004/009/012/035)",
+    "21 - Data Link Layer Conformance (DLL001-DLL041)",
     "22 - Tester Regressions (UAL003/011/038/048, CAL033/044)",
     "23 - Power Cycle and Cmd48 Condition Change (manual)"
   ]

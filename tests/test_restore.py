@@ -150,7 +150,7 @@ def test_one_lost_frame_leaves_no_test_value(clock, prefix, lose):
   "18": "Cmd0 secondary - Config Changed still set",
   "19": "Cmd0 short addr 5 - answers",
   "20": "[NI] Cmd2 - device still answers, loop current not fixed",
-  "21": "[DLL035] Cmd0 - 18 preambles received",
+  "21": "[DLL035] Cmd3 - 18 preambles, answer 1 of 10",
   "22": "[UAL003C] Cmd7 - signaling off",
   "23": "[UAL038A] Cmd0 - counter, Configuration Changed set",
 }.items())

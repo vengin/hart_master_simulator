@@ -886,14 +886,35 @@ def failed_test_ids(results):
 
 
 @pytest.mark.parametrize("prefix,fault,test_ids", [
+  ("21", "many_preambles_ignored", {"DLL001A"}),
+  ("21", "one_preamble", {"DLL001C", "DLL001D"}),
+  ("21", "preamble_count_kept", {"DLL001D"}),
+  ("21", "five_preambles", {"DLL001E"}),
+  ("21", "false_delimiter_deaf", {"DLL001E"}),
+  ("21", "false_delimiter_deaf_twice", {"DLL001D", "DLL001E"}),
+  ("21", "flipped_preamble", {"DLL001F"}),
   ("21", "phys_type_dropped", {"DLL002"}),
   ("21", "answers_non_stx", {"DLL002"}),
+  ("21", "expansion_answered", {"DLL002"}),
   ("21", "embedded_frame_answered", {"DLL003"}),
+  ("21", "foreign_frame_not_read", {"DLL003", "DLL015"}),
   ("21", "short_any_cmd", {"DLL004"}),
-  ("21", "bad_check_silent", {"DLL009/012"}),
-  ("21", "bad_check_executed", {"DLL009/012"}),
-  ("21", "bad_check_broadcast", {"DLL009/012"}),
+  ("21", "wrong_master_bit", {"DLL001E", "DLL005", "DLL006", "DLL012", "DLL032", "Restore"}),
+  ("21", "burst_bit_echoed", {"DLL006"}),
+  ("21", "burst_bit_refused", {"DLL006"}),
+  ("21", "device_id_ignored", {"DLL007", "DLL015"}),
+  ("21", "byte_count_ignored", {"DLL009"}),
+  ("21", "no_gap_time_out", {"DLL009"}),
+  ("21", "bad_check_silent", {"DLL009", "DLL012"}),
+  ("21", "bad_check_executed", {"DLL012"}),
+  ("21", "bad_check_broadcast", {"DLL012"}),
+  ("21", "buffer_overflow", {"DLL014"}),
+  ("21", "dribble_byte", {"DLL020"}),
+  ("21", "any_polling_address", {"DLL015", "DLL032"}),
   ("21", "lost_preambles", {"DLL035"}),
+  ("21", "extra_preamble", {"DLL035"}),
+  ("21", "c59_any_number", {"DLL035"}),
+  ("21", "second_frame_answered", {"DLL041"}),
   ("22", "late_status", {"UAL003C", "UAL003E", "UAL038C", "UAL048B"}),
   ("22", "c9_rc30_8_slots", {"UAL011A"}),
   ("22", "counter_on_same_value", {"UAL038A"}),
@@ -919,13 +940,88 @@ def test_tester_scenario_reports_the_fault_under_its_test_id(prefix, fault, test
   assert failed_test_ids(results) == test_ids, failures(results)
 
 
-def test_dll002_covers_every_delimiter_without_expansion_bytes():
-  steps = [st for st in SCENARIOS[scenario("21")]["steps"] if st["label"].startswith("[DLL002]")]
-  assert sorted(st["delimiter"] for st in steps) == [d for d in range(256) if not d & 0x60]
-  for st in steps:
-    is_request = st["delimiter"] & 0x07 == 0x02
-    assert bool(st.get("expect_no_response")) != is_request, st["label"]
-    assert st["use_long"] == bool(st["delimiter"] & 0x80), st["label"]
+def _sent_frames(prefix, slave):
+  """{step label: request as sent} of a scenario; a label used again keeps the first one."""
+  steps = SCENARIOS[scenario(prefix)]["steps"]
+  runner = sim.ScenarioRunner(port=slave, steps=steps, unique_id=None, poll_addr=slave.default_poll)
+  sent = {}
+  runner.step_done.connect(lambda i, label, tx, rx, latency: sent.setdefault(label, tx))
+  runner.run()
+  return sent
+
+
+def test_dll002_sends_every_delimiter_without_and_every_request_with_expansion_bytes():
+  sent = {label: tx.lstrip(b"\xff") for label, tx in _sent_frames("21", FakeSlave()).items() if "[DLL002]" in label}
+  assert sorted(f[0] for f in sent.values()) == [d for d in range(256) if not d & 0x60 or d & 0x07 == 0x02]
+  answered = {f[0] for label, f in sent.items() if label.endswith(" - answered")}
+  assert answered == {0x02, 0x0A, 0x12, 0x1A, 0x82, 0x8A, 0x92, 0x9A}
+  for label, f in sent.items():
+    count_at = (7 if f[0] & 0x80 else 3) + (f[0] >> 5 & 3)             # the frame agrees with its delimiter
+    assert len(f) == count_at + f[count_at] + 2 and sim.calc_checksum(f) == 0, label
+
+
+def test_scenario_21_sends_the_frames_of_the_test_matrix():
+  # Appendix C of the compliance summary; the device: polling address 7, long address 27 8B 01 23 45
+  sent = _sent_frames("21", FakeSlave(poll_addr=7))
+  cmd1, own0 = "82 a7 8b 01 23 45 01 00 c8", "82 a7 8b 01 23 45 00 00 c9"
+  requests = {}
+  for label, tx in sent.items():
+    requests.setdefault(label.split("]")[0][1:], []).append(tx.hex(" "))
+  ignored = {test: [f for f in requests[test] if f != "ff ff ff ff ff " + cmd1] for test in requests}
+  assert ignored["DLL001C"] == ["f0 3f cf " + cmd1, "f0 3f cf ff " + cmd1, "f0 3f 30 " + cmd1, "f0 3f 30 ff " + cmd1]
+  assert ignored["DLL001D"] == [f"{'ff ' * n}{bad} {cmd1}" for n in (3, 4) for bad in ("07", "07 ff", "87", "87 ff")]
+  assert requests["DLL001E"] == ["ff ff ff 07 ff ff 02 87 00 00 85", "ff ff ff 07 ff ff 82 27 8b 01 23 45 01 00 48"]
+  assert ignored["DLL001F"] == [f"{b} {b} {b} {b} {b} {cmd1}" for b in "00 fe fd fb f7 ef df bf 7f".split()]
+  inside = "ff ff ff ff ff " + own0                                      # a request in the data of another frame
+  frames = {test: [f[15:] for f in requests[test] if f.startswith("ff " * 5)] for test in requests}
+  for n, delimiter in enumerate(("a6", "c6", "e6"), 1):
+    body = bytes.fromhex(f"{delimiter} a7 8b 01 23 44 {'00' * n} 00 0e {inside}")
+    assert frames["DLL003"][n - 1] == (body + bytes([sim.calc_checksum(body)])).hex(" ")
+  assert frames["DLL005"] == ["02 87 00 00 85", "02 07 00 00 05", own0, "82 27 8b 01 23 45 00 00 49"]
+  assert frames["DLL006"] == ["02 47 00 00 45", "82 e7 8b 01 23 45 00 00 89"]
+  assert [f[3:17] for f in frames["DLL007"][:5]] == ["a8 8b 01 23 45", "a7 8c 01 23 45", "a7 8b 02 23 45",
+                                                     "a7 8b 01 24 45", "a7 8b 01 23 46"]
+  assert [f[18:] for f in frames["DLL009"] if f != cmd1] == ["01 01 c9", "01 0a c2", "01 01 00 9c 55"]
+  assert [f[:20] for f in frames["DLL015"][:4]] == ["82 a7 8b 01 23 44 03", "02 86 00 0e ff ff ff",
+                                                   "86 a7 8b 01 23 44 03", "82 a7 8b 01 23 45 03"]
+  assert all(inside in f for f in frames["DLL015"][:4])
+  first, second = frames["DLL041"][0].split(" ff ff ff ff ff ")
+  assert first.startswith("86 a7 8b 01 23 44 01 07 ") and second.startswith("81 ff ff e7 8b 00 01 07 ")
+  # its own polling address, then every bit of it changed, then all of them
+  assert frames["DLL032"] == [f"02 {7 ^ a:02x} 00 00 {7 ^ a ^ 2:02x}" for a in (0, 1, 2, 4, 8, 16, 32, 63)]
+
+
+@pytest.mark.parametrize("test", ["DLL001C", "DLL001D", "DLL001F", "DLL004"])
+def test_a_normal_request_follows_each_frame_that_must_be_ignored(test):
+  steps = SCENARIOS[scenario("21")]["steps"]
+  after = [following for st, following in zip(steps, steps[1:])
+           if st["label"].startswith(f"[{test}]") and st.get("expect_no_response")]
+  assert after and all(st["label"] == f"[{test}] Cmd1 - answered again" and st["expect_rc"] == 0 for st in after)
+
+
+@pytest.mark.parametrize("bit", range(6))
+@pytest.mark.parametrize("poll_addr", [0, 5, 62])
+def test_dll032_finds_an_ignored_bit_of_the_polling_address(poll_addr, bit):
+  slave = FakeSlave({f"polling_bit_{bit}_ignored"}, poll_addr=poll_addr)
+  _ok, _fail, results = run_scenario(scenario("21"), slave, poll_addr=poll_addr)
+  assert "DLL032" in failed_test_ids(results), failures(results)
+
+
+@pytest.mark.parametrize("prefix", ["20", "21"])
+@pytest.mark.parametrize("own", [None, 4, 21], ids=["not told", "4", "21"])
+def test_response_preambles_are_not_changed_if_they_could_not_be_restored(prefix, own):
+  # the device does not tell their number (Cmd0 byte 12), or tells one that Cmd59 refuses
+  slave = FakeSlave({"short_identity"} if own is None else ())
+  slave.ram["pre"] = slave.nv["pre"] = own or 5
+  _ok, _fail, results = run_scenario(scenario(prefix), slave)
+  assert slave.ram["pre"] == (own or 5)
+  unsent = [lbl for _i, lbl, r in failures(results) if r.startswith("no saved value 'response preambles")]
+  assert unsent == [st["label"] for st in SCENARIOS[scenario(prefix)]["steps"] if st["cmd"] == 59]
+
+
+def test_dll035_counts_the_preambles_of_40_answers():
+  steps = [st for st in SCENARIOS[scenario("21")]["steps"] if st["label"].startswith("[DLL035] Cmd3")]
+  assert [st["expect_preambles"] for st in steps] == [n for n in (5, 10, 18, 20) for _ in range(10)]
 
 
 def _requests(prefix, slave):
@@ -1061,7 +1157,7 @@ def test_scenario_23_restores_the_address_before_the_long_last_prompt():
 
 def test_abort_of_scenario_21_restores_the_response_preambles():
   slave = FakeSlave()
-  _run_with_abort("21", slave, abort_after_label="[DLL035] Cmd59 - 18 response preambles")
+  _run_with_abort("21", slave, abort_after_label="[DLL035] Cmd59 - 18 preambles")
   assert slave.ram["pre"] == 5
 
 

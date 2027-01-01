@@ -2,8 +2,8 @@
 firmware tree, or the compiler to build its emulator, is missing; firmware that
 does not compile is an error.
 
-The emulator passes bytes, not a modulated signal: a reply that starts before the
-modem's carrier is up (DLL035, fixed in V2.34) is complete here."""
+The emulator passes bytes, not a modulated signal: response preambles that a receiver
+loses, or a false one that it adds (DLL035), cannot show here."""
 import os
 import sys
 import tempfile
