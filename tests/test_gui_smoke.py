@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
+from PyQt5.QtGui import QFontDatabase  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 import hart_master_simulator as sim  # noqa: E402
@@ -23,7 +24,11 @@ from fake_slave import FakeSlave, UNIQUE_ADDR, VirtualClock, make_gated  # noqa:
 
 @pytest.fixture(scope="module")
 def app():
-  return QApplication.instance() or QApplication([])
+  app = QApplication.instance() or QApplication([])
+  # Off-screen there are no fonts: load the one of the style sheet, so that sizes are real
+  for name in ("cour.ttf", "courbd.ttf"):
+    QFontDatabase.addApplicationFont(os.path.join(os.environ.get("WINDIR", ""), "Fonts", name))
+  return app
 
 
 @pytest.fixture
@@ -614,6 +619,58 @@ def test_finished_scenario_keeps_its_step_results_when_shown_again(app, window, 
   assert window._lbl_scenario_summary.text().startswith("Done: %d/%d OK" % (n, n))
 
 
+@pytest.fixture
+def new_window(app, monkeypatch, tmp_path):
+  """new_window(width, height) -> the program, started on a screen of this size, with its
+  Scenarios tab shown."""
+  from types import SimpleNamespace
+  from PyQt5.QtCore import QRect
+  if "Courier New" not in QFontDatabase().families():
+    pytest.skip("no Courier New on this PC: the widths would be others")
+  monkeypatch.setattr(sim.HartMasterSim, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+  windows = []
+
+  def make(width, height):
+    screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, width, height))
+    monkeypatch.setattr(sim.QApplication, "primaryScreen", staticmethod(lambda: screen))
+    w = sim.HartMasterSim()
+    windows.append(w)
+    w.show()
+    w._tabs.setCurrentIndex(1)
+    app.processEvents()
+    return w
+  yield make
+  for w in windows:
+    w._worker.stop()
+    w.close()
+
+
+def test_scenario_names_are_not_cut_off(app, new_window):
+  w = new_window(1920, 1040)
+  table = w._scn_list
+  name = next(iter(SCENARIOS))
+  for result in ("", "⏳ running", "✓ PASS", "✗ FAIL", "ABORTED", "SKIPPED"):
+    w._set_scn_result(name, result, "260/260", "#94a3b8")
+    app.processEvents()
+    assert table.columnWidth(0) >= table.sizeHintForColumn(0), result
+
+
+def test_manual_scenarios_are_marked_as_skipped_without_repeating_their_name(app, window,
+                                                                             monkeypatch):
+  monkeypatch.setattr(sim.HartMasterSim, "RUN_ALL_GAP_MS", 0)
+  rows = _run_all_in_gui(app, window, FakeSlave())
+  skipped = {n for n, result in rows.items() if result == "SKIPPED"}
+  assert skipped == {n for n in SCENARIOS if SCENARIOS[n].get("manual_only")}
+  assert all("manual)" in n for n in skipped)
+
+
+def test_steps_stay_readable_next_to_the_scenarios_on_a_small_screen(new_window):
+  w = new_window(1366, 728)
+  assert w.width() == 1366
+  assert w._scenario_table.width() >= 450
+  assert w._scn_list.width() >= 450
+
+
 def _too_short(window, app):
   """Shown window, then made too short for the left panel."""
   window.show()
@@ -678,7 +735,8 @@ def test_left_panel_squeezes_button_gaps_before_scrolling(window, app):
   """A window up to 39 px (13 button gaps x 3 px) too short for the left panel
   closes the gaps between the command buttons, as v1.1.x did, instead of scrolling."""
   window.show()
-  app.processEvents()
+  for _ in range(2):                # the status bar gets its final height in the second pass
+    app.processEvents()
   scroll = window._left_scroll
   natural = scroll.widget().layout().minimumSize().height()
   chrome = window.height() - scroll.viewport().height()
@@ -693,7 +751,7 @@ def test_left_panel_squeezes_button_gaps_before_scrolling(window, app):
 
 
 def test_left_panel_gets_its_preferred_width(window, app):
-  window.resize(3000, 860)          # offscreen fonts: the tabs need more than 1482 px
+  window.resize(3000, 860)          # the tabs need more width in the font of other PCs
   window.show()
   app.processEvents()
   window._fit_left_panel(avail_height=5000)       # no vertical scroll bar taking width

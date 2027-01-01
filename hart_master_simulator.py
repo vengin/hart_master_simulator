@@ -1441,7 +1441,7 @@ class HartMasterSim(QMainWindow):
     self.setWindowTitle("HART Master Simulator  v1.3.0")
     # Fits a 1366x768 laptop; the left panel scrolls when the window is short
     self.setMinimumSize(1000, 600)
-    width, height = 1482, 860
+    width, height = 1652, 860      # wide enough for the scenario names and the steps next to them
     screen = QApplication.primaryScreen()
     if screen is not None:
       avail = screen.availableGeometry()
@@ -2581,7 +2581,7 @@ class HartMasterSim(QMainWindow):
     layout.setSpacing(6)
 
     # Left: scenario list (checkbox per row) | right: details of the shown scenario
-    h_split = QSplitter(Qt.Horizontal)
+    h_split = self._scn_split = QSplitter(Qt.Horizontal)
     layout.addWidget(h_split, 1)
 
     # ---- Left pane: scenario list ----
@@ -2593,9 +2593,10 @@ class HartMasterSim(QMainWindow):
     self._scn_list = QTableWidget(0, 3)
     self._scn_list.setHorizontalHeaderLabels(["Scenario", "Result", "Steps OK"])
     sl_header = self._scn_list.horizontalHeader()
+    sl_header.setSectionResizeMode(QHeaderView.Fixed)    # results take no room from the names
     sl_header.setSectionResizeMode(0, QHeaderView.Stretch)
-    sl_header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-    sl_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+    self._scn_list.setColumnWidth(1, 88)
+    self._scn_list.setColumnWidth(2, 78)
     self._scn_list.verticalHeader().setVisible(False)
     self._scn_list.setEditTriggers(QTableWidget.NoEditTriggers)
     self._scn_list.setSelectionBehavior(QTableWidget.SelectRows)
@@ -2705,8 +2706,7 @@ class HartMasterSim(QMainWindow):
 
     h_split.addWidget(right_w)
     h_split.setStretchFactor(0, 0)
-    h_split.setStretchFactor(1, 1)
-    h_split.setSizes([480, 980])
+    h_split.setStretchFactor(1, 1)        # the widths: _fit_scenario_list
 
     # ---- Bottom: run buttons, options, overall verdict ----
     btn_row = QHBoxLayout()
@@ -2742,6 +2742,16 @@ class HartMasterSim(QMainWindow):
     return w
 
   # --- scenario list / settings ---
+
+  def _fit_scenario_list(self):
+    """The list gets the width that its longest name needs, the steps next to it the rest,
+    but at least 450 px: only on a small screen are the names cut off."""
+    table, steps = self._scn_list, 450
+    wanted = (table.sizeHintForColumn(0) + 2 * table.frameWidth()
+              + table.verticalScrollBar().sizeHint().width()
+              + sum(table.columnWidth(c) for c in range(1, table.columnCount())))
+    room = self._tabs.width() - 24                 # without the margins around both
+    self._scn_split.setSizes([min(wanted, room - steps), steps])
 
   def _load_settings(self) -> dict:
     try:
@@ -2965,7 +2975,7 @@ class HartMasterSim(QMainWindow):
     for n in names:
       self._set_scn_result(n, "queued", "", "#94a3b8")
     for n in skipped:
-      self._set_scn_result(n, "SKIPPED (manual)", "", "#94a3b8")
+      self._set_scn_result(n, "SKIPPED", "", "#94a3b8")
     self._lbl_run_all_summary.setVisible(True)
     self._update_run_all_summary()
 
@@ -3276,6 +3286,7 @@ class HartMasterSim(QMainWindow):
     if not self._left_fitted:
       self._left_fitted = True
       QTimer.singleShot(0, self._fit_left_panel)   # after the first layout pass
+      QTimer.singleShot(0, self._fit_scenario_list)
 
   def _fit_left_panel(self, avail_height: int = None, passes: int = 3):
     """Grow the window so the left panel shows everything without scrolling,
