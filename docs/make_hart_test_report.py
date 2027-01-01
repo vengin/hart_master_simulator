@@ -5,6 +5,10 @@ HART Master Simulator log, in the style of the BUOS document template.
 
 Every frame is decoded again here, byte by byte, and every checksum is
 re-computed, independent of the verdicts written by the simulator.
+
+The scenario descriptions in the report are the present ones: for an old log, run
+the repository version that recorded it (a scenario whose steps have changed since
+gets no description, and the program says so).
 """
 import argparse
 import copy
@@ -25,7 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from lib.hart_codec import decode_packed_ascii                    # noqa: E402
 from hart_master_simulator import (UNIT_CODES, response_code_text,   # noqa: E402
-                                   DEVICE_STATUS_BITS, KNOWN_MANUFACTURERS_16)
+                                   COMM_STATUS_BITS, DEVICE_STATUS_BITS,
+                                   KNOWN_MANUFACTURERS_16)
 from lib import scenarios as SCN                                  # noqa: E402
 
 TOOL = "HART Master Simulator v1.3.0"
@@ -98,6 +103,20 @@ DELIMITERS = {
   0x06: "ACK, short (polling) address – field device to master",
   0x86: "ACK, long (unique) address – field device to master",
 }
+FRAME_TYPES = {1: "BACK", 2: "STX", 6: "ACK"}         # delimiter bits 2-0
+
+def delimiter_text(d):
+  """Meaning of a delimiter; the ones of the data link tests from their bits."""
+  if d in DELIMITERS:
+    return DELIMITERS[d]
+  parts = [FRAME_TYPES.get(d & 7, f"reserved frame type {d & 7}"),
+           "long (unique) address" if d & 0x80 else "short (polling) address"]
+  phys, exp = d >> 3 & 3, d >> 5 & 3
+  if phys:
+    parts.append(f"physical layer type {phys}")
+  if exp:
+    parts.append(f"{exp} expansion byte{'s'[:exp - 1]}")
+  return ", ".join(parts)
 
 CLASSIFICATION = {0: "Not classified", 64: "Temperature", 65: "Pressure",
                   66: "Volumetric flow", 67: "Velocity", 68: "Volume", 69: "Length",
@@ -345,14 +364,21 @@ def split_frame(raw):
   d = raw[i]
   alen = 5 if d & 0x80 else 1
   a = i + 1
-  c = a + alen
+  e = a + alen
+  c = e + (d >> 5 & 3)               # after the expansion bytes
+  if c + 2 > len(raw):
+    return None
   bc = raw[c + 1]
   data = raw[c + 2:c + 2 + bc]
   cs = raw[c + 2 + bc] if c + 2 + bc < len(raw) else None
-  return {"pre": i, "delim": d, "addr": raw[a:a + alen], "a_off": a, "cmd": raw[c],
-          "c_off": c, "bc": bc, "data": data, "d_off": c + 2, "cs": cs,
+  return {"pre": i, "delim": d, "addr": raw[a:e], "a_off": a, "expansion": raw[e:c],
+          "cmd": raw[c], "c_off": c, "bc": bc, "data": data, "d_off": c + 2, "cs": cs,
           "cs_off": c + 2 + bc, "cs_calc": xor(raw[i:c + 2 + bc]),
           "complete": len(data) == bc and cs is not None, "long": bool(d & 0x80)}
+
+
+def is_broadcast(f):
+  return f["long"] and not f["addr"][0] & 0x3F and not any(f["addr"][1:])
 
 
 def addr_text(f):
@@ -361,33 +387,44 @@ def addr_text(f):
   burst = "; burst bit set" if a[0] & 0x40 else ""
   if not f["long"]:
     return f"Bit 7 = {a[0] >> 7}: {master}{burst}; polling address {a[0] & 0x3F}"
-  if not (a[0] & 0x3F) and not any(a[1:]):
+  if is_broadcast(f):
     return f"Bit 7 = {a[0] >> 7}: {master}{burst}; broadcast address (all 38 bits 0)"
   return (f"Bit 7 = {a[0] >> 7}: {master}{burst}; expanded device type bits "
           f"0x{a[0] & 0x3F:02X} {a[1]:02X}, device ID {a[2]:02X} {a[3]:02X} {a[4]:02X}")
 
 
 def frame_rows(raw, is_req):
-  """Field table rows for a complete frame."""
+  """Field table rows of a frame; an answer may be cut off anywhere."""
   f = split_frame(raw)
-  rows = [(brange(0, f["pre"]), "Preamble", f"FF ×{f['pre']}", f"{f['pre']} preamble bytes"),
-          (str(f["pre"]), "Delimiter", f"{f['delim']:02X}",
-           DELIMITERS.get(f["delim"], "unexpected delimiter")),
-          (brange(f["a_off"], len(f["addr"])), "Address", sp(f["addr"]), addr_text(f)),
-          (str(f["c_off"]), "Command", f"{f['cmd']:02X}",
-           f"{f['cmd']} – {CMD_NAMES.get(f['cmd'], 'unknown')}"),
-          (str(f["c_off"] + 1), "Byte count", f"{f['bc']:02X}",
-           f"{f['bc']} byte(s) follow" + ("" if is_req else " (2 status bytes + data)"))]
+  if not f:
+    return [(brange(0, len(raw)), "Incomplete frame", sp(raw), "no complete frame header")]
+  rows = [(brange(0, f["pre"]), "Preamble", f"FF ×{f['pre']}", f"{f['pre']} preamble bytes")
+          if f["pre"] else ("–", "Preamble", "–", "not in the log"),
+          (str(f["pre"]), "Delimiter", f"{f['delim']:02X}", delimiter_text(f["delim"])),
+          (brange(f["a_off"], len(f["addr"])), "Address", sp(f["addr"]), addr_text(f))]
+  if f["expansion"]:
+    n = len(f["expansion"])
+    rows.append((brange(f["c_off"] - n, n), "Expansion", sp(f["expansion"]),
+                 "announced by bits 6–5 of the delimiter"))
+  rows += [(str(f["c_off"]), "Command", f"{f['cmd']:02X}",
+            f"{f['cmd']} – {CMD_NAMES.get(f['cmd'], 'unknown')}"),
+           (str(f["c_off"] + 1), "Byte count", f"{f['bc']:02X}",
+            f"{f['bc']} byte(s) follow" + ("" if is_req else " (2 status bytes + data)"))]
   data, off = f["data"], f["d_off"]
   if is_req:
     rows += layout_rows(REQ.get(f["cmd"]), data, off) if data else []
   else:
-    rc, st = data[0], data[1]
-    rc_meaning = ("communication error summary" if rc & 0x80 else rc_text(f["cmd"], rc))
-    rows.append((str(off), "Response code", f"{rc:02X}", f"{rc} – {rc_meaning}"))
-    rows.append((str(off + 1), "Field device status", f"{st:02X}", stat_bits(st)))
-    if rc == 0 or len(data) > 2:
-      rows += layout_rows(RESP.get(f["cmd"]), data[2:], off + 2)
+    for rc in data[:1]:
+      rc_meaning = ("communication error: "
+                    + ", ".join(name for bit, name in COMM_STATUS_BITS.items() if rc & bit)
+                    if rc & 0x80 else rc_text(f["cmd"], rc))
+      rows.append((str(off), "Response code", f"{rc:02X}", f"{rc} – {rc_meaning}"))
+    for st in data[1:2]:
+      rows.append((str(off + 1), "Field device status", f"{st:02X}", stat_bits(st)))
+    rows += layout_rows(RESP.get(f["cmd"]), data[2:], off + 2)
+  if f["cs"] is None:
+    return rows + [("–", "Checksum", "–", f"missing, the frame is cut off: {len(data)} of {f['bc']} bytes "
+                                          "after the byte count")]
   ok = f["cs"] == f["cs_calc"]
   rows.append((str(f["cs_off"]), "Checksum", f"{f['cs']:02X}",
                ("valid" if ok else f"INVALID – correct value would be {f['cs_calc']:02X}")
@@ -442,15 +479,32 @@ def parse_log(path):
     i += 1
   for s in scns:
     for st in s["steps"]:
-      f = split_frame(st["tx"])
-      st["cmd"] = f["cmd"]
-      st["txf"] = f
+      st["txf"] = split_frame(st["tx"]) if st["tx"] else None    # None: the step sent nothing
+      st["cmd"] = st["txf"]["cmd"] if st["txf"] else None
       st["rxf"] = split_frame(st["rx"]) if st["rx"] else None
-      if st["rxf"]:
-        st["rc"], st["status"] = st["rxf"]["data"][0], st["rxf"]["data"][1]
-      else:
-        st["rc"] = st["status"] = None
+      both = st["rxf"] and len(st["rxf"]["data"]) >= 2           # an answer may be cut off
+      st["rc"], st["status"] = st["rxf"]["data"][:2] if both else (None, None)
   return scns, meta, len(lines)
+
+
+def passed(st):
+  return st["result"].startswith("PASS")
+
+def undamaged(st):
+  return bool(st["rxf"]) and st["rxf"]["cs"] == st["rxf"]["cs_calc"]
+
+def valid(st):
+  """RC 0 in an undamaged answer: its data can be used."""
+  return undamaged(st) and st["rc"] == 0
+
+def resp_data(st):
+  """Data of an answer, without the two status bytes."""
+  return st["rxf"]["data"][2:]
+
+def data_byte(st, i):
+  """Byte i of the data of a valid answer, or None."""
+  data = resp_data(st) if valid(st) else b""
+  return data[i] if i < len(data) else None
 
 
 def short_result(st):
@@ -463,17 +517,19 @@ def short_result(st):
 
 def variant(st):
   f = st["txf"]
+  if not f:
+    return "no request"
   a = f["addr"][0]
   master = "P" if a & 0x80 else "S"
   if not f["long"]:
     addr = f"short {a & 0x3F}"
-  elif not (a & 0x3F) and not any(f["addr"][1:]):
+  elif is_broadcast(f):
     addr = "long, broadcast"
   else:
     addr = "long"
-  pre = f["pre"]
+  pre = f", {f['pre']} pre." if f["pre"] else ""
   extra = "" if f["cs"] == f["cs_calc"] else ", bad checksum"
-  return f"{addr}, {master}, {pre} pre.{extra}"
+  return f"{addr}, {master}{pre}{extra}"
 
 
 # --------------------------------------------------------------- docx helpers
@@ -958,6 +1014,189 @@ def desc_blocks(text):
   return blocks
 
 
+def and_list(items):
+  """15, 18 and 19"""
+  items = [str(x) for x in items]
+  return " and ".join(filter(None, [", ".join(items[:-1]), *items[-1:]]))
+
+
+def id_list(ids):
+  """Transaction IDs in a sentence; only the first ones of a long list."""
+  return and_list(ids if len(ids) <= 10 else [*ids[:9], f"{len(ids) - 9} more"])
+
+
+def manual_scenarios(meta):
+  """Numbers of the scenarios that RUN ALL skipped, as the log names them."""
+  return [int(n) for n in re.findall(r"(?:^|; )(\d+) - ", meta["skipped"])]
+
+
+def preamble_text(steps):
+  """What the log shows about the number of response preambles."""
+  if not any(st["txf"] and st["txf"]["pre"] for st in steps):
+    return ("The log was saved without preamble bytes (\"Show preambles\" was not ticked in the "
+            "test tool), so it does not show how many preambles the DUT sends.")
+  setting, seen = None, {}                       # (set, received) -> transaction IDs
+  for st in steps:
+    if st["cmd"] == 59 and st["rc"] in (0, None):
+      setting = data_byte(st, 0)                 # this response may still have the old number
+      continue
+    if st["cmd"] in (0, 11, 21) and data_byte(st, 12) is not None:
+      setting = data_byte(st, 12)
+    if setting is not None and st["rxf"]:
+      seen.setdefault((setting, st["rxf"]["pre"]), []).append(st["id"])
+  short = {k: ids for k, ids in sorted(seen.items()) if k[1] < k[0]}
+  more = "".join(f" More arrived in {id_list(ids)} ({got} bytes for the setting {n})."
+                 for (n, got), ids in sorted(seen.items()) if got > n)
+  set_in = "set in the DUT (Command 0 byte 12 / Command 59)"
+  if not short:
+    return (f"Every response arrived with {'at least the number of' if more else 'all'} preamble bytes "
+            f"{set_in}: " + and_list(sorted({n for n, _ in seen})) + "." + more)
+  less = [i for ids in short.values() for i in ids]
+  full = [i for (n, got), ids in seen.items() if got == n for i in ids]
+  counts = ", ".join(f"{got} bytes received for the setting {n}" if k == 0 else f"{got} for the setting {n}"
+                     for k, (n, got) in enumerate(short))
+  if len(less) < len(full):
+    text = f"The responses arrived with all preamble bytes {set_in}, except {and_list(less)}: {counts}"
+  else:
+    text = (f"Responses carry fewer preamble bytes than the number {set_in}: {counts}"
+            + (f"; the full count was received in {and_list(full)}" if full else ""))
+  return (text + "." + more + " The first preambles are lost while the carrier is still starting (test "
+          "DLL035 of the HART Test System, corrected in firmware V2.34). A receiver needs only 2 preambles to "
+          "synchronise (R2), so the frames are valid.")
+
+
+def silence_reason(st):
+  """Why the DUT must not answer this request."""
+  f = st["txf"]
+  if FRAME_TYPES.get(f["delim"] & 7) != "STX":
+    return "frame that is not a request"
+  if f["cs"] != f["cs_calc"]:
+    return "bad checksum" + (" on the broadcast address" if is_broadcast(f) else "")
+  if f["cmd"] in (11, 21):
+    return "wrong tag"
+  if is_broadcast(f):
+    return "broadcast address with a command that must not be answered"
+  if f["long"]:
+    return "address of another device"
+  return ("command other than 0 on the short address" if f["cmd"]
+          else "no device at that polling address")
+
+
+def silence_text(steps):
+  """The steps without an answer: required silence, missing answers, and steps that sent nothing."""
+  silent = [st for st in steps if st["txf"] and not st["rx"]]
+  missing = [st["id"] for st in silent if not passed(st)]
+  unsent = [st["id"] for st in steps if not st["txf"]]
+  reasons = dict.fromkeys(silence_reason(st) for st in silent if passed(st))
+  text = []
+  if reasons:
+    text.append(f"The other {len(silent) - len(missing)} requests were negative tests where silence "
+                f"is the required behaviour ({', '.join(reasons)}).")
+  if missing:
+    text.append(f"These requests need an answer but got none: {', '.join(missing)}.")
+  if unsent:
+    text.append(f"These steps sent no request (reason in the log): {', '.join(unsent)}.")
+  return " ".join(text)
+
+
+def frame_checks(steps):
+  """IDs of the responses with a wrong or missing checksum, of the requests with a wrong
+  one, and of the undamaged responses that do not repeat the command and the address."""
+  return ([st["id"] for st in steps if st["rx"] and not undamaged(st)],
+          [st["id"] for st in steps if st["txf"] and st["txf"]["cs"] != st["txf"]["cs_calc"]],
+          [st["id"] for st in steps if undamaged(st)
+           and (st["rxf"]["cmd"], st["rxf"]["addr"]) != (st["cmd"], st["txf"]["addr"])])
+
+
+def checksum_text(steps):
+  bad_rx, bad_tx, no_echo = frame_checks(steps)
+  n_rx, n_tx = (sum(bool(st[k]) for st in steps) for k in ("rx", "tx"))
+  return ("Every checksum in the log was re-computed by the report generator, independently "
+          f"of the test tool: {n_rx - len(bad_rx)} of {n_rx} response checksums are valid"
+          + (f" (wrong or missing: {', '.join(bad_rx)})" if bad_rx else "")
+          + f"; {n_tx - len(bad_tx)} request checksums are valid and {len(bad_tx)} requests "
+          f"({', '.join(bad_tx) or 'none'}) carry a deliberately wrong checksum. Every response "
+          "echoes the command number and the address of its request"
+          + (f", except {and_list(no_echo)}." if no_echo else "."))
+
+
+# Values that the scenarios write: name, write command, read command, place in the data read
+WRITTEN = [
+  ("polling address and loop current mode", 6, 7, slice(0, 2)), ("message", 17, 12, slice(0, 24)),
+  ("tag, descriptor and date", 18, 13, slice(0, 21)), ("final assembly number", 19, 16, slice(0, 3)),
+  ("long tag", 22, 20, slice(0, 32)), ("PV units", 44, 1, slice(0, 1)),
+  ("transducer serial number", 49, 14, slice(0, 3)), ("number of response preambles", 59, 0, slice(12, 13)),
+]
+
+
+def value_before(steps, cmd):
+  """The first valid answer to the read command `cmd`, if the test had not written that value yet."""
+  writes = [write for _name, write, read, _place in WRITTEN if read == cmd]
+  for st in steps:
+    if st["cmd"] in writes:
+      refused = st["rc"] != 0 if undamaged(st) else not st["rx"] and passed(st)
+      if not refused:                            # written, or perhaps (its answer was lost)
+        return None
+    if st["cmd"] == cmd and valid(st):
+      return st
+  return None
+
+
+def restored_text(steps):
+  """Does the DUT have its old values again? From the frames, not from the verdicts."""
+  written, changed = [], []
+  for name, write, read, place in WRITTEN:
+    seen = [st for st in steps if st["cmd"] in (write, read) and valid(st)]
+    values = [resp_data(st) if st["cmd"] == write else resp_data(st)[place] for st in seen]
+    if any(st["cmd"] == write for st in seen):
+      written.append(name)
+      if seen[0]["cmd"] == write or values[0] != values[-1]:
+        changed.append(f"{name} (last seen in {seen[-1]['id']})")
+  if changed:
+    return f"The log does not show that these values were restored: {and_list(changed)}."
+  return (f"The values that the test wrote ({', '.join(written)}) were restored: the last value of each "
+          "in the log is the first one." if written else "")
+
+
+def cold_start_text(steps):
+  """What the log shows of the Cold Start bit, which each master gets once after a power-up."""
+  text = []
+  for verdict in (True, False):
+    ids = [st["id"] for st in steps if "UAL010" in st["label"] and passed(st) is verdict]
+    if ids:
+      text.append(f"Step{'s' * (len(ids) > 1)} {and_list(ids)} {'passed' if verdict else 'failed'}.")
+  at_first, later = [], []
+  for master in ("primary", "secondary"):
+    answers = [st for st in steps if undamaged(st) and st["status"] is not None
+               and (st["txf"]["addr"][0] >= 0x80) is (master == "primary")]
+    at_first += [f"to the {master} master ({st['id']})" for st in answers[:1] if st["status"] & 0x20]
+    later += [st["id"] for st in answers[1:] if st["status"] & 0x20]
+  if later:
+    text.append("The Cold Start bit (0x20) was also set after the first response to a master "
+                f"({id_list(later)}): the DUT restarted during the run or does not clear the bit.")
+  elif at_first:
+    text.append(f"The Cold Start bit (0x20) was set only in the first response {and_list(at_first)}. The "
+                "log does not show when the DUT was last powered up, so the cold start behaviour of both "
+                "masters after a power cycle is not demonstrated.")
+  else:
+    text.append("The Cold Start bit (0x20) was not set in any response, so the log does not show the "
+                "cold start behaviour.")
+  return " ".join(text)
+
+
+def unclassified(steps):
+  """Device variables with classification 0 in Command 54."""
+  return sorted({data_byte(st, 0) for st in steps if st["cmd"] == 54 and data_byte(st, 21) == 0})
+
+
+def description(scn):
+  """Present description of a logged scenario; None if its steps have changed since."""
+  now = next((v for k, v in SCN.SCENARIOS.items() if int(k.split(" ")[0]) == scn["no"]), None)
+  if now and {st["label"] for st in scn["steps"]} <= {st["label"] for st in now["steps"]}:
+    return now.get("description", "")
+  return None
+
+
 def first(steps, pred):
   for s in steps:
     if pred(s):
@@ -974,19 +1213,27 @@ def build(args):
              "(expected hart_log_YYYYMMDD_HHMMSS...)")
   rec_date, rec_time = "-".join(m.group(1, 2, 3)), ":".join(m.group(4, 5))
   scns, meta, nlines = parse_log(args.log)
+  manual = manual_scenarios(meta)
+  if not manual or any(s["no"] in manual for s in scns):
+    print("WARNING: not the log of just one RUN ALL run (skipped scenarios: "
+          f"{and_list(manual) or 'none'}), but the text of this report is written for one")
   steps = [st for s in scns for st in s["steps"]]
+  sent = [st for st in steps if st["txf"]]
   by_cmd = {}
-  for st in steps:
+  for st in sent:
     by_cmd.setdefault(st["cmd"], []).append(st)
   cmds = sorted(by_cmd)
-
-  # independent checks
-  cs_bad_rx = [st["id"] for st in steps if st["rxf"] and st["rxf"]["cs"] != st["rxf"]["cs_calc"]]
-  cs_bad_tx = [st["id"] for st in steps if st["txf"]["cs"] != st["txf"]["cs_calc"]]
-  cmd_echo_bad = [st["id"] for st in steps if st["rxf"] and st["rxf"]["cmd"] != st["cmd"]]
-  addr_echo_bad = [st["id"] for st in steps if st["rxf"] and st["rxf"]["addr"] != st["txf"]["addr"]]
+  c0 = value_before(steps, 0)
+  if not c0 or data_byte(c0, 6) is None:
+    sys.exit("no valid answer to Command 0 in the log: the device under test is not known")
+  sw_rev = data_byte(c0, 6)
+  descs = {s["no"]: description(s) for s in scns}
+  changed = [no for no, text in descs.items() if text is None]
+  if changed:
+    print(f"WARNING: scenarios changed since the log was recorded: {and_list(changed)}. Their "
+          "descriptions are left out; the repository version that recorded the log has them")
   n_rx = sum(1 for st in steps if st["rx"])
-  n_pass = sum(1 for st in steps if st["result"].startswith("PASS"))
+  n_pass = sum(1 for st in steps if passed(st))
   n_fail = len(steps) - n_pass
 
   d = prepare_template(args.template, args.fw, log_name)
@@ -1002,7 +1249,7 @@ def build(args):
          "that was sent to the device, the request frame, the response frame and their "
          "byte-by-byte meaning.")
   B.para(f"The test was run with the {TOOL} (Ectron in-house HART master) in \"Run All\" mode: "
-         f"{len(scns)} automatic test scenarios, {len(steps)} request/response transactions, "
+         f"{len(scns)} automatic test scenarios, {len(sent)} request/response transactions, "
          f"{len(cmds)} different command numbers. All frames in this document are copied from "
          f"the raw test log ({log_name}); the log file itself is embedded in Appendix A.")
   B.para("The device identity read during the test is in Section 4, the results summary in "
@@ -1045,13 +1292,13 @@ def build(args):
   B.table(None, [
     ("Device under test", "481 Back-Up Overspeed Module (BUOS), Ectron Model M1334 (481C), "
                           "P/N 481-500-02, digital board 481-600d Rev D3"),
-    ("Firmware", f"V{args.fw} (reported by Command 0 as software revision "
-                 f"{split_frame(by_cmd[0][0]['rx'])['data'][2 + 6]})"),
+    ("Firmware", f"V{args.fw} (reported by Command 0 as software revision {sw_rev})"),
     ("Test tool", f"{TOOL}, HART primary/secondary master on a PC"),
-    ("Physical layer", f"HART FSK modem on serial port {meta['port'] or 'COM3'}, "
+    ("Physical layer", f"HART FSK modem on serial port {meta['port'] or '(not named in the log)'}, "
                        "1200 bit/s, 8 data bits, odd parity, 1 stop bit"),
     ("Run mode", "Run All – automatic scenarios in sequence, no operator action"),
-    ("Scenarios run", f"{len(scns)} of {len(scns) + 3} (see Section 8 for the 3 manual ones)"),
+    ("Scenarios run", f"{len(scns)} of {len(scns) + len(manual)} (see Section 8 for the "
+                      f"{len(manual)} manual ones)"),
     ("Test date", f"{rec_date}, start {rec_time} (from the log file name)"),
     ("Raw evidence", f"{log_name}\n{nlines} lines\nSHA-256 {log_sha}"),
   ], [2880, 7200], label_col=True)
@@ -1060,21 +1307,27 @@ def build(args):
 
   # ---------------------------------------------------------------- 3
   B.heading("3  How to read the frame records", 1)
+  preambles = any(st["txf"]["pre"] for st in sent)
   B.para("Each HART frame is shown twice: first as the raw bytes exactly as logged "
          "(hexadecimal, in transmission order), then as a field table. In the field table, "
-         "\"Byte\" is the position in the frame counted from 0 (the first preamble byte), "
+         "\"Byte\" is the position in the frame counted from 0 "
+         f"({'the first preamble byte' if preambles else 'the delimiter'}), "
          "\"Raw\" are the bytes of the field and \"Value / meaning\" is the decoded content.")
   B.caption(3, "HART frame structure (R2)")
   B.table(["Field", "Length", "Content"], [
     ("Preamble", "2–20 bytes", "0xFF bytes for receiver synchronisation"),
     ("Delimiter", "1 byte", "Frame type and address format: 0x02 / 0x82 request (STX), "
-                            "0x06 / 0x86 response (ACK); bit 7 = long address"),
+                            "0x06 / 0x86 response (ACK); bit 7 = long address, bits 6–5 = "
+                            "number of expansion bytes, bits 4–3 = physical layer type"),
     ("Address", "1 or 5 bytes", "Bit 7 of the first byte = master (1 primary, 0 secondary), "
                                 "bit 6 = burst mode. Short: polling address in bits 5–0. "
                                 "Long: expanded device type (14 bits) + 3-byte device ID"),
+    ("Expansion", "0–3 bytes", "Only if the delimiter announces it"),
     ("Command", "1 byte", "Command number"),
     ("Byte count", "1 byte", "Number of bytes between the byte count and the checksum"),
-    ("Response code", "1 byte", "Responses only. 0 = success; other values see R3/R4"),
+    ("Response code", "1 byte", "Responses only. 0 = success; bit 7 set (128 and more) = "
+                                "communication error, the request was not executed; other "
+                                "values see R3/R4"),
     ("Field device status", "1 byte", "Responses only. Bit 7 malfunction, 6 configuration "
                                        "changed, 5 cold start, 4 more status available, "
                                        "3 loop current fixed, 2 loop current saturated, "
@@ -1086,58 +1339,27 @@ def build(args):
          "Text fields are HART packed ASCII (6 bits per character) unless stated otherwise. "
          "Units are HART unit codes (R5). The \"Variant\" column of the transaction tables "
          "gives the address mode (short n / long / broadcast), the master (P primary, "
-         "S secondary) and the number of request preambles.")
-  full = [st["id"] for st in steps if st["rxf"] and st["rxf"]["pre"] in (5, 8)]
-  B.para("Responses carry one preamble byte fewer than the number set in the DUT "
-         "(Command 0 byte 12 / Command 59): 4 bytes received for the setting 5, 7 for the "
-         "setting 8. This is consistent with the receiving HART modem losing the first character "
-         "while it detects the carrier (typical FSK modem behaviour)"
-         + (f"; in {len(full)} responses ({', '.join(full)}) the full count was received"
-            if full else "")
-         + ". A receiver needs only 2 preambles to synchronise (R2), so the frames are valid.")
-  B.para("Every checksum in the log was re-computed by the report generator, independently "
-         f"of the test tool: {n_rx} of {n_rx} response checksums are valid"
-         + ("" if not cs_bad_rx else f" EXCEPT {', '.join(cs_bad_rx)}")
-         + f"; {len(steps) - len(cs_bad_tx)} request checksums are valid and "
-         f"{len(cs_bad_tx)} requests ({', '.join(cs_bad_tx) or 'none'}) carry a deliberately "
-         "wrong checksum (Scenario 7). Every response echoes the command number "
-         + ("and the address of its request." if not cmd_echo_bad and not addr_echo_bad
-            else f"– exceptions: {', '.join(cmd_echo_bad + addr_echo_bad)}."))
+         f"S secondary){' and the number of request preambles' if preambles else ''}.")
+  B.para(preamble_text(steps))
+  B.para(checksum_text(steps))
 
   # ---------------------------------------------------------------- 4
   B.heading("4  Device identification", 1)
-  B.para("Values reported by the DUT before any configuration write in the test run "
-         "(Scenario 1 and the setup steps of Scenario 17). Writes made during the test were "
-         "restored at the end of each scenario.")
+  B.para("Values reported by the DUT before the test wrote them; the last column names the "
+         "transaction. " + restored_text(steps))
   ident = []
-  def resp_of(st):
-    return st["rxf"]["data"][2:]
-  c0 = first(by_cmd[0], lambda s: s["rx"] and s["rc"] == 0)
-  for (_b, name, _raw, val) in layout_rows(CMD0, resp_of(c0), 0):
-    if name.startswith("Expansion"):
-      continue
-    ident.append((name, val, f"Cmd 0, {c0['id']}"))
-  def add_ident(cmd, label=None, pick=None, sid=None):
-    cand = by_cmd.get(cmd, [])
-    st = first(cand, lambda s: s["rx"] and s["rc"] == 0 and (sid is None or s["scn"] == sid))
-    if not st:
-      return
-    for (_b, name, _raw, val) in layout_rows(RESP[cmd], resp_of(st), 0):
-      if pick and name not in pick:
-        continue
-      ident.append((label or name, val, f"Cmd {cmd}, {st['id']}"))
-  add_ident(7, pick={"Polling address", "Loop current mode"})
-  add_ident(12, sid=17)
-  add_ident(13, sid=17)
-  add_ident(20, sid=17)
-  add_ident(16, sid=17)
-  add_ident(14)
+  def add_ident(cmd, pick=None):
+    st = value_before(steps, cmd)
+    for (_b, name, _raw, val) in layout_rows(RESP[cmd], resp_data(st), 0) if st else []:
+      if not name.startswith("Expansion") and (not pick or name in pick):
+        ident.append((name, val, f"Cmd {cmd}, {st['id']}"))
+  for cmd in (0, 7, 12, 13, 20, 16, 14):
+    add_ident(cmd)
   add_ident(15, pick={"PV range values units", "PV upper range value", "PV lower range value",
                       "PV damping value (s)", "Write protect code", "PV transfer function"})
   add_ident(50)
   B.caption(4, "DUT identification as read over HART")
   B.table(["Parameter", "Value", "Source"], ident, [3240, 4680, 2160], label_col=True)
-  sw_rev = resp_of(c0)[6]
   fw_ok = args.fw.split(".")[-1].lstrip("0") == str(sw_rev)
   B.para(f"The software revision reported by Command 0 ({sw_rev}) "
          + ("matches" if fw_ok else "DOES NOT MATCH") + f" the firmware under test, V{args.fw}.")
@@ -1146,23 +1368,20 @@ def build(args):
 
   # ---------------------------------------------------------------- 5
   B.heading("5  Results summary", 1)
-  B.para(f"Result of the run: {n_pass} of {len(steps)} transactions passed, {n_fail} failed. "
-         f"The DUT answered {n_rx} requests. The other {len(steps) - n_rx} requests were "
-         "negative tests where silence is the required behaviour (no device at that polling "
-         "address, broadcast address with a command that must not be answered, wrong tag, "
-         "bad checksum).")
+  B.para(f"Result of the run: {n_pass} of {len(steps)} steps passed, {n_fail} failed. "
+         f"The DUT answered {n_rx} requests. {silence_text(steps)}")
   B.caption(5, "Results per scenario")
   rows = []
   for s in scns:
-    np_ = sum(1 for st in s["steps"] if st["result"].startswith("PASS"))
+    np_ = sum(1 for st in s["steps"] if passed(st))
     rows.append((str(s["no"]), s["title"], str(len(s["steps"])), str(np_),
                  str(len(s["steps"]) - np_), "PASS" if np_ == len(s["steps"]) else "FAIL"))
   rows.append(("", "Total", str(len(steps)), str(n_pass), str(n_fail),
                "PASS" if not n_fail else "FAIL"))
   B.table(["No.", "Scenario", "Steps", "Passed", "Failed", "Result"], rows,
           [720, 5400, 900, 1020, 1020, 1020])
-  B.source("Scenarios 15, 18 and 19 need operator action (power cycle) and are not part of "
-           "this run; see Section 8.")
+  B.source(f"Scenarios {and_list(manual)} need operator action (power cycle) and are not part "
+           "of this run; see Section 8.")
 
   B.caption(5, "Command coverage")
   rows = []
@@ -1176,8 +1395,11 @@ def build(args):
                  f"6.{cmds.index(c) + 1}"))
   B.table(["Cmd", "Name", "Class", "Count", "Response codes seen", "Implemented",
            "Section"], rows, [600, 3480, 1500, 760, 1700, 1180, 860], size=15)
+  absent = [c for c in cmds if c in UNIVERSAL and {st["rc"] for st in by_cmd[c]} - {None} == {64}]
   B.source("Implemented = the DUT executes the command; \"No (RC 64)\" = the DUT answers "
-           "\"Command not implemented\" as required for commands the BUOS does not support.")
+           "\"Command not implemented\" as required for commands the BUOS does not support."
+           + (f" Every field device must implement the Universal commands; missing: {and_list(absent)}."
+              if absent else ""))
 
   # ---------------------------------------------------------------- 6
   B.page_break()
@@ -1221,8 +1443,9 @@ def build(args):
         B.table(["Byte", "Field", "Raw", "Value / meaning"], frame_rows(st["rx"], False),
                 FIELD_W, mono_cols=(2,), size=15)
       else:
-        B.para("Response: none within the response time-out – this is the required "
-               "behaviour for this request.", after=60)
+        B.para("Response: none within the response time-out – "
+               + ("this is the required behaviour for this request."
+                  if passed(st) else "this request needs an answer."), after=60)
       if st["info"]:
         B.source("Test tool note: " + st["info"])
     B.caption(6, f"All Command {c} transactions")
@@ -1239,16 +1462,18 @@ def build(args):
   B.para("The scenarios in the order they were run. The purpose text is the scenario "
          "description from the test tool. The frames of every step are in the test log "
          "embedded in Appendix A; decoded examples are in Section 6.")
-  descs = {int(k.split(" ")[0]): v.get("description", "") for k, v in SCN.SCENARIOS.items()}
   for s in scns:
     B.heading(f"7.{s['seq']}  Scenario {s['no']} – {s['title']}", 2)
-    for kind, text in desc_blocks(descs.get(s["no"], "")):
+    if descs[s["no"]] is None:
+      B.source("The test tool has changed this scenario since the log was recorded; its present "
+               "description does not apply and is left out.")
+    for kind, text in desc_blocks(descs[s["no"]] or ""):
       if kind == "bullet":
         B.bullet(text)
       else:
         B.para(text, after=40)
     B.caption(7, f"Scenario {s['no']} steps")
-    rows = [(st["id"], st["label"], str(st["cmd"]), variant(st),
+    rows = [(st["id"], st["label"], "–" if st["cmd"] is None else str(st["cmd"]), variant(st),
              "–" if st["rc"] is None else str(st["rc"]),
              "–" if st["status"] is None else f"0x{st['status']:02X}", short_result(st))
             for st in s["steps"]]
@@ -1260,54 +1485,39 @@ def build(args):
   B.heading("8  Limitations and open items", 1)
   B.para("The following points are not covered by this test run. They are listed so that the "
          "coverage of this report is not over-stated.")
-  ual010 = [st for st in steps if "UAL010" in st["label"]]
-  cold = ual010 and ual010[0]["status"] is not None and ual010[0]["status"] & 0x20
+  rc7 = [st["id"] for st in steps if st["rc"] == 7]
   oi = [
     ("FTR-OI-01", "Write protection (RC 7 \"In write-protect mode\")",
      "The BUOS does not implement write protection: Command 15 reports write protect code "
      "251 (\"None\"). RC 7 cannot be produced, so the write-protect behaviour of the write "
-     "commands is not tested. All write commands were accepted with RC 0.",
+     "commands is not tested. " + (f"RC 7 in this run: {id_list(rc7)}." if rc7 else
+                                   "No request of this run was answered with RC 7."),
      "Open – not applicable unless write protection is added"),
     ("FTR-OI-02", "Power Cycle (manual) scenarios not run",
      "Scenarios that need an operator to power-cycle the DUT were skipped in Run All mode: "
      + meta["skipped"] + ". Not covered: Cold Start bit per master after power-up; "
      "non-volatile storage of message, tag, descriptor, date, final assembly number, long "
      "tag, configuration change counter, Configuration Changed bits and polling address "
-     "across a power cycle.", "Open – run scenarios 15, 18, 19 and issue as an addendum"),
+     "across a power cycle"
+     + ("; loop current mode across a power cycle; More Status Available for a new condition "
+        "in Command 48" if 23 in manual else "") + ".",
+     f"Open – run scenarios {', '.join(map(str, manual))} and issue as an addendum"),
   ]
-  if not cold:
-    seen = [st for st in steps if st["status"] is not None and st["status"] & 0x20]
-    st_txt = f"0x{ual010[0]['status']:02X}"
-    if seen:
-      masters = {}
-      for st in seen:
-        m = "primary" if st["txf"]["addr"][0] & 0x80 else "secondary"
-        masters.setdefault(m, []).append(st["id"])
-      where = " and ".join(f"{', '.join(ids)} ({m} master)" for m, ids in masters.items())
-      why = (f"The Cold Start bit (0x20) was set only in {where}. It was clear in the "
-             f"later responses to the same master, so at UAL010 the status "
-             f"was {st_txt}. The log does not show when the DUT was last powered up, so "
-             "the cold start behaviour of both masters after a power cycle is not "
-             "demonstrated")
-    else:
-      why = ("The DUT was not power-cycled before the run, so the Cold Start bit (0x20) "
-             f"was never set (status {st_txt}). The cold start behaviour is therefore not "
-             "demonstrated by this log")
-    oi.append(("FTR-OI-03", "Cold Start bit (UAL010)",
-               f"Steps {', '.join(s['id'] for s in ual010)} passed in the test tool. "
-               f"{why}. Covered by FTR-OI-02 (scenario 15).",
-               "Open – together with FTR-OI-02"))
-  oi.append(("FTR-OI-%02d" % (len(oi) + 1), "Command 54 classification",
-             "Command 54 reports classification 0 (\"Not classified\") for all device "
-             "variables. This is the device's design value, recorded for information.",
-             "Information"))
+  oi.append(("FTR-OI-03", "Cold Start bit (UAL010)",
+             cold_start_text(steps) + " Covered by FTR-OI-02 (scenario 15).",
+             "Open – together with FTR-OI-02"))
+  if unclassified(steps):
+    oi.append(("FTR-OI-04", "Command 54 classification",
+               "Command 54 reports classification 0 (\"Not classified\") for device variable "
+               f"{and_list(unclassified(steps))}. This is the device's design value, recorded for "
+               "information.", "Information"))
   B.caption(8, f"{DOC['number']} open items")
   B.table(["ID", "Item", "Description", "Status"], oi, [1180, 1980, 5120, 1800], size=16)
 
   # ---------------------------------------------------------------- App A
   B.page_break()
   B.heading("Appendix A  Test log transcript", 1)
-  B.para(f"Here is the full test log {log_name} with all {len(steps)} transactions, "
+  B.para(f"Here is the full test log {log_name} with all {len(sent)} transactions, "
          "unchanged (double-click the icon to open it). Its SHA-256 hash is given in "
          "Section 2.")
   p = B.para()
@@ -1320,9 +1530,10 @@ def build(args):
     if rel.reltype.endswith("/image") and f'"{rid}"' not in xml:
       d.part.drop_rel(rid)
   d.save(args.out)
-  print(f"wrote {args.out}: {len(scns)} scenarios, {len(steps)} transactions, "
-        f"{len(cmds)} commands; rx checksum errors {cs_bad_rx}; bad tx {cs_bad_tx}; "
-        f"cmd echo errors {cmd_echo_bad}; addr echo errors {addr_echo_bad}")
+  bad_rx, bad_tx, no_echo = frame_checks(steps)
+  print(f"wrote {args.out}: {len(scns)} scenarios, {len(sent)} transactions, "
+        f"{len(cmds)} commands; rx checksum errors {bad_rx}; bad tx {bad_tx}; "
+        f"echo errors {no_echo}")
 
 
 def main():
