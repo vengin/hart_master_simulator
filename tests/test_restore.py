@@ -36,7 +36,7 @@ class LineClock(VirtualClock):
 class Line(FakeSlave):
   """The device behind a real line: an answer takes its time, and a request sent meanwhile
   collides with it. lose = "request", "reply" or "check byte": spoils the next exchange."""
-  ANSWER_AFTER_S, CHAR_S = 0.04, sim.HART_BITS_PER_CHAR / sim.HART_BAUD
+  ANSWER_AFTER_S, CHAR_S = 0.047, sim.HART_BITS_PER_CHAR / sim.HART_BAUD
   lose = on_write = None
 
   def __init__(self, clock):

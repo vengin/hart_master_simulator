@@ -1,8 +1,8 @@
 """In-memory HART 7 field device used to test the simulator offline.
 
-FakeSlave models the Ectron BUOS firmware behaviour (V2.37) that the scenarios
+FakeSlave models the Ectron BUOS firmware behaviour (V2.38) that the scenarios
 check: HART 7.3.3 per-master status bits, NV persistence, broadcast rules, frame
-delimiters, short-address rule, bad check bytes, C0-C22, C38, C42, C48 and the
+reception byte by byte, addresses, bad check bytes, C0-C22, C38, C42, C48 and the
 common practice commands. It also acts as the serial port given to ScenarioRunner.
 tests/test_emulator.py runs the same scenarios on the real firmware.
 
@@ -30,16 +30,41 @@ tests/test_emulator.py runs the same scenarios on the real firmware.
                         the device does not apply them (old BUOS)
   short_write_stored    a write with too few bytes is stored although RC 5 is returned
   hart5_revision        Cmd0 reports HART revision 5
+  short_identity        Cmd0 with 12 data bytes, as in HART 5: no response preambles
 Faults that the HART Test System looks for, with its test:
+  many_preambles_ignored  requests with more than 20 preambles not answered (DLL001A)
+  one_preamble          one preamble is enough (DLL001C/D)
+  preamble_count_kept   a damaged byte does not restart the count (DLL001D)
+  five_preambles        fewer than 5 preambles are not enough (DLL001E)
+  false_delimiter_deaf  after a damaged byte nothing is received until the line is
+                        silent (DLL001E)
+  false_delimiter_deaf_twice  ... the next transmission is not received either (DLL001D)
+  flipped_preamble      a preamble with one wrong bit counts (DLL001F)
   phys_type_dropped     STX with physical layer type 1-3 not answered (DLL002)
   answers_non_stx       ACK / BACK frames answered like requests (DLL002)
-  embedded_frame_answered  request inside a frame with expansion bytes answered
-                        (DLL003)
+  expansion_answered    requests with expansion bytes answered (DLL002)
+  embedded_frame_answered  a frame with expansion bytes is not read to its end: a
+                        request inside it is answered (DLL003)
+  foreign_frame_not_read  ... nor is any frame for another device (DLL015)
   short_any_cmd         every command answered on a short address (DLL004)
-  bad_check_silent      frame with a bad check byte dropped silently (DLL009/012)
+  burst_bit_echoed      burst bit of the request returned (DLL006)
+  burst_bit_refused     requests with the burst bit not answered (DLL006)
+  device_id_ignored     only the device type of the long address compared (DLL007)
+  byte_count_ignored    a frame that is too short for its byte count is answered with
+                        0x88 (DLL009)
+  no_gap_time_out       ... and its missing bytes taken from the next request
+  bad_check_silent      frame with a bad check byte dropped silently (DLL009, DLL012)
   bad_check_executed    ... answered with 0x88, but the command was executed
   bad_check_broadcast   ... answered even on the Broadcast Address
+  buffer_overflow       more than 24 data bytes: communication status 0x82 (DLL014)
+  dribble_byte          one byte more after the check byte (DLL020)
+  any_polling_address   answers at every polling address (DLL032)
+  polling_bit_<n>_ignored  bit n (0-5) of the polling address not compared (DLL032)
   lost_preambles        2 response preambles missing (DLL035)
+  extra_preamble        now and then one response preamble more (DLL035)
+  c59_any_number        Cmd59 accepts any number of preambles (DLL035)
+  second_frame_answered  a frame directly behind another one is answered whatever its
+                        address and type (DLL041)
   late_status           device status built before the command runs, so changes
                         show one reply late (UAL003C/E, UAL038C)
   counter_on_same_value a write of the stored value counts as a change (UAL038A)
@@ -79,6 +104,7 @@ ST_MORE_STATUS = 0x10
 ST_LOOP_FIXED = 0x08
 
 COMM_BAD_CHECK_BYTE = 0x88   # communication status: longitudinal parity error
+COMM_BUFFER_OVERFLOW = 0x82
 NO_SPEED_SIGNAL = 0x02       # bit of Cmd48 byte 0 (`cond`)
 C48_LEN = 14
 TICKS_PER_DAY = 24 * 3600 * 32000      # Cmd9 time stamp: 1/32 ms since midnight
@@ -162,11 +188,14 @@ def make_gated(slave):
 
 
 class FakeSlave:
-  def __init__(self, faults=(), poll_addr=0, echo=False, write_protect=False, cond=0):
+  def __init__(self, faults=(), poll_addr=0, echo=False, write_protect=False, cond=0, stray=b""):
     """echo: emulate a half-duplex modem that echoes the request on RX
-    (True = exact copy, "short" = copy with only 2 preambles)."""
+    (True = exact copy, "short" = copy with only 2 preambles, a number = copy
+    without that many bytes at its beginning).
+    stray: bytes that the modem of the PC picks up after each request."""
     self.faults = set(faults)
     self.echo = echo
+    self.stray = stray
     self.write_protect = write_protect
     self.cond = cond                    # Cmd48 byte 0
     self.powered = True
@@ -180,6 +209,9 @@ class FakeSlave:
     self.cold = PRIMARY | SECONDARY
     self.pending_save = False
     self.rx_buf = b""
+    self.partial = b""                  # frame that waits for its rest (fault no_gap_time_out)
+    self.deaf = False                   # fault false_delimiter_deaf_twice
+    self.answers = 0
     self.log = []                       # (request cmd, responded) for debugging
     self.resets = 0
 
@@ -259,58 +291,116 @@ class FakeSlave:
       raise IOError("Attempting to use a port that is not open")
     frame = bytes(frame)
     if self.echo:
-      self.rx_buf += frame if self.echo is True else b"\xff\xff" + frame.lstrip(b"\xff")
+      self.rx_buf += (b"\xff\xff" + frame.lstrip(b"\xff") if self.echo == "short"
+                      else frame if self.echo is True else frame[self.echo:])
+    self.rx_buf += self.stray
     resp = self._handle(frame)
     if resp:
       self.rx_buf += resp
     return len(frame)
 
   # -------------------------------------------------------------- protocol
-  def _handle(self, frame):
+  def _handle(self, sent):
+    """Answer to one transmission of the master, None = silence."""
     if not self.powered:
       return None
     self.clock = (self.clock + 32000) % TICKS_PER_DAY
-    i = 0
-    while i < len(frame) and frame[i] == 0xFF:
-      i += 1
-    if i < 2 or i >= len(frame):
-      return None
-    delim = frame[i]
-    if delim & 0x60:                         # expansion bytes: the whole frame is dropped
-      inner = frame.find(b"\xff\xff", i)
-      if "embedded_frame_answered" in self.faults and inner >= 0:
-        return self._handle(frame[inner:])
+    for n, frame in enumerate(self._frames(bytes(sent))):
+      answer = self._answer(frame, behind_another=n > 0)
+      if answer:                             # it does not listen while it answers
+        return answer
+    return None
+
+  def _frames(self, sent):
+    """Receive byte by byte: the frames in `sent`, which has no gaps, each from its
+    delimiter on. A frame needs 2 preambles; the byte count says where it ends. One that
+    is still incomplete when the line falls silent is dropped."""
+    f = self.faults
+    needed = 1 if "one_preamble" in f else 5 if "five_preambles" in f else 2
+    sent, self.partial = self.partial + sent, b""
+    frames, preambles, i = [], 0, 0
+    if self.deaf:
+      self.deaf = False
+      return frames
+    while i < len(sent):
+      byte = sent[i]
+      if byte == 0xFF or "flipped_preamble" in f and byte.bit_count() == 7:
+        preambles, i = preambles + 1, i + 1
+        continue
+      enough = preambles >= needed and not ("many_preambles_ignored" in f and preambles > 20)
+      if not enough or byte & 0x07 not in (0x01, 0x02, 0x06):       # no delimiter: search on
+        if enough and "false_delimiter_deaf" in f:
+          break
+        if enough and "false_delimiter_deaf_twice" in f:
+          self.deaf = True
+          break
+        if "preamble_count_kept" not in f:
+          preambles = 0
+        i += 1
+        continue
+      preambles = 0
+      if (byte & 0x60 and "embedded_frame_answered" in f
+          or "foreign_frame_not_read" in f and not self._addressed(sent[i:])):
+        i += 1
+        continue
+      count_at = i + (7 if byte & 0x80 else 3) + (byte >> 5 & 3)
+      end = count_at + sent[count_at] + 2 if count_at < len(sent) else len(sent) + 1
+      if end > len(sent):
+        if "no_gap_time_out" in f:
+          self.partial = b"\xff\xff" + sent[i:]
+        if "byte_count_ignored" in f:
+          frames.append(sent[i:])
+        break
+      frames.append(sent[i:end])
+      i = end
+    return frames
+
+  def _addressed(self, frame):
+    """A request (STX) that has this device's long or polling address."""
+    mine = self.unique_addr if frame[0] & 0x80 else bytes([self.ram["poll"]])
+    return frame[0] & 0x07 == 0x02 and bytes([frame[1] & 0x3F]) + frame[2:1 + len(mine)] == mine
+
+  def _answer(self, frame, behind_another=False):
+    """Answer to one frame (from its delimiter on), None = silence."""
+    delim = frame[0]
+    n_expansion = delim >> 5 & 3
+    if n_expansion and "expansion_answered" not in self.faults:
       return None
     if delim & 0x18 and "phys_type_dropped" in self.faults:
       return None
-    if (delim & 0x07) != 0x02:               # only STX requests
-      if "answers_non_stx" not in self.faults or (delim & 0x07) not in (0x01, 0x06):
-        return None
+    never_mind = behind_another and "second_frame_answered" in self.faults
+    if delim & 0x07 != 0x02 and not never_mind and "answers_non_stx" not in self.faults:
+      return None                            # only STX requests
     is_long = bool(delim & 0x80)
     alen = 5 if is_long else 1
-    addr = frame[i + 1:i + 1 + alen]
-    cmd = frame[i + 1 + alen]
-    n = frame[i + 2 + alen]
-    data = frame[i + 3 + alen:i + 3 + alen + n]
-    cs = frame[i + 3 + alen + n] if i + 3 + alen + n < len(frame) else None
-    bad_check = cs != _xor(frame[i:i + 3 + alen + n])
+    addr = frame[1:1 + alen]
+    body_at = 1 + alen + n_expansion
+    cmd, n = frame[body_at:body_at + 2]
+    data = frame[body_at + 2:body_at + 2 + n]
+    bad_check = frame[body_at + 2 + n:] != bytes([_xor(frame[:body_at + 2 + n])])
     if bad_check and "bad_check_silent" in self.faults:
+      return None
+    if addr[0] & 0x40 and "burst_bit_refused" in self.faults:
       return None
     master = PRIMARY if addr[0] & 0x80 else SECONDARY
 
     broadcast = False
     if is_long:
       a = bytes([addr[0] & 0x3F]) + addr[1:]
+      compared = 2 if "device_id_ignored" in self.faults else 5
       if a == bytes(5):
         broadcast = True
         if cmd not in (11, 21) and "broadcast_any_cmd" not in self.faults:
           return None
         if bad_check and "bad_check_broadcast" not in self.faults:
           return None                        # every device on the loop would answer
-      elif a != self.unique_addr:
+      elif a[:compared] != self.unique_addr[:compared] and not never_mind:
         return None
     else:
-      if (addr[0] & 0x3F) != self.ram["poll"] or self.ram["poll"] == 63:
+      ignored = sum(1 << n for n in range(6) if f"polling_bit_{n}_ignored" in self.faults)
+      if (addr[0] ^ self.ram["poll"]) & 0x3F & ~ignored and "any_polling_address" not in self.faults:
+        return None
+      if self.ram["poll"] == 63:
         return None
       if cmd != 0 and "short_any_cmd" not in self.faults:
         return None                          # only Cmd0 has a short address
@@ -324,11 +414,16 @@ class FakeSlave:
                else bytes([mbit | self.unique_addr[0]]) + self.unique_addr[1:])
     else:
       raddr = bytes([mbit | self.ram["poll"]])   # address of the request
+    if "burst_bit_echoed" in self.faults:
+      raddr = bytes([raddr[0] | addr[0] & 0x40]) + raddr[1:]
 
-    if bad_check:
+    too_long = len(data) > 24 and "buffer_overflow" in self.faults
+    if bad_check or too_long:
       if "bad_check_executed" in self.faults:
         self._command(cmd, data, master)
       rc, payload, status = COMM_BAD_CHECK_BYTE, b"", self._status(master, served=False)
+      if too_long:
+        rc = COMM_BUFFER_OVERFLOW
     else:
       status = None
       if "late_status" in self.faults and cmd not in (11, 21, 38):
@@ -341,8 +436,11 @@ class FakeSlave:
       if status is None:
         status = self._status(master)
     out = bytes([0x86 if is_long else 0x06]) + raddr + bytes([cmd, len(payload) + 2, rc, status]) + payload
+    self.answers += 1
     preambles = self.ram["pre"] - (2 if "lost_preambles" in self.faults else 0)
-    resp = bytes([0xFF] * preambles) + out + bytes([_xor(out)])
+    if "extra_preamble" in self.faults and self.answers % 7 == 0:
+      preambles += 1
+    resp = bytes([0xFF] * preambles) + out + bytes([_xor(out)]) + bytes("dribble_byte" in self.faults)
     if cmd == 42 and rc == 0:
       self._after_c42()
     return resp
@@ -382,8 +480,9 @@ class FakeSlave:
   def _c0_data(self):
     r = self.ram
     revision = 5 if "hart5_revision" in self.faults else 7
-    return bytes([254, EXP_DEV_TYPE >> 8, EXP_DEV_TYPE & 0xFF, 5, revision, 7, 26, (5 << 3), 0]) + self.device_id + \
+    data = bytes([254, EXP_DEV_TYPE >> 8, EXP_DEV_TYPE & 0xFF, 5, revision, 7, 26, (5 << 3), 0]) + self.device_id + \
       bytes([r["pre"], 3, r["ccc"] >> 8, r["ccc"] & 0xFF, 0, 0x61, 0xF6, 0x61, 0xF6, 1])
+    return data[:12] if "short_identity" in self.faults else data
 
   def _write(self, data, need, apply):
     if self.write_protect and "wp_not_enforced" not in self.faults:
@@ -554,9 +653,9 @@ class FakeSlave:
     if cmd == 59:
       if not data:
         return 5, b""
-      if data[0] > 20:
+      if data[0] > 20 and "c59_any_number" not in self.faults:
         return 3, b""
-      if data[0] < 5:
+      if data[0] < 5 and "c59_any_number" not in self.faults:
         return 4, b""
       return self._write(data, 1, lambda d: r.__setitem__("pre", d[0]))
     if cmd in CP_NOT_IMPLEMENTED and "c40_accepted" in self.faults:

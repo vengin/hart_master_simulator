@@ -343,7 +343,7 @@ def test_eval_expect_no_response():
 
 # ---------------------------------------------------------------------------
 # The device model itself: the exchanges of the HART Test System logs
-# (BUOS HART Compliance Summary V2.35-V2.37)
+# (BUOS HART Compliance Summary V2.35-V2.38)
 # ---------------------------------------------------------------------------
 
 class Talker:
@@ -431,7 +431,7 @@ def test_fake_slave_data_link_layer():
     [True] * 3 + [False] * 4                                   # DLL002
   inner = sim.build_long_frame(slave.unique_addr, 0)
   assert t.ask(0, inner, delimiter=0x86, expansion=b"\x00") is None         # DLL003
-  assert t.frame(_bad_check(sim.build_short_frame(0, 0)))[0::2] == (0x88, b"")   # DLL009/012
+  assert t.frame(_bad_check(sim.build_short_frame(0, 0)))[0::2] == (0x88, b"")   # DLL012
   assert t.frame(_bad_check(sim.build_long_frame(slave.unique_addr, 17, bytes(24)))) == (0x88, 0, b"")
   assert slave.ram["msg"] != bytes(24)                         # not executed
   assert t.frame(_bad_check(sim.build_long_frame(bytes(5), 11, slave.ram["tag"]))) is None
@@ -439,6 +439,39 @@ def test_fake_slave_data_link_layer():
   assert t.preambles == 18                                     # DLL035
   slave.ram["poll"] = 63
   assert t.frame(sim.build_short_frame(63, 0)) is None         # 63 is never answered
+
+
+def test_fake_slave_receives_byte_by_byte():
+  t = Talker(FakeSlave())
+  heard = lambda sent: t.frame(sent) is not None
+  request = sim.build_long_frame(UNIQUE_ADDR, 1, preamble_count=0)
+  # DLL001: 2 or more preambles directly in front of the delimiter
+  assert [n for n in (0, 1, 2, 5, 29) if heard(b"\xff" * n + request)] == [2, 5, 29]
+  assert not heard(b"\xff\xff\xff\x07" + request) and not heard(b"\xff\xff\xff\x87\xff" + request)
+  assert heard(b"\xff\xff\xff\x07\xff\xff" + request)
+  assert not any(heard(bytes([b]) * 5 + request) for b in range(255))
+  # DLL015, DLL041: a frame ends where its byte count says; what it contains is no request
+  other = bytes([UNIQUE_ADDR[0], UNIQUE_ADDR[1], 0, 0, 1])
+  whole = b"\xff" * 5 + request
+  for delimiter in (0x82, 0x86, 0x81):
+    assert not heard(sim.build_long_frame(other, 3, whole, delimiter=delimiter))
+    assert heard(sim.build_long_frame(other, 3, whole, delimiter=delimiter) + whole)   # the one behind it is
+  assert t.frame(sim.build_long_frame(UNIQUE_ADDR, 3, whole))[0] == 0 and t.preambles == 5
+  # DLL009: a frame that stays incomplete is dropped, and does not disturb the next one
+  assert not heard(whole[:-1]) and not heard(whole[:-2] + b"\x05" + whole[-1:]) and heard(whole)
+
+
+def test_fake_slave_looks_at_the_whole_address_but_not_at_the_burst_bit():
+  t = Talker(FakeSlave())
+  for i in range(5):                                           # DLL007
+    address = bytearray(UNIQUE_ADDR)
+    address[i] ^= 1
+    assert t.frame(sim.build_long_frame(bytes(address), 1)) is None, i
+  for frame in (b"\xff\xff\x02\x40\x00\x00\x42", b"\xff\xff\x82\xe7" + UNIQUE_ADDR[1:] + b"\x00\x00"):
+    frame += b"" if len(frame) == 7 else bytes([sim.calc_checksum(frame)])
+    t.slave.write(frame)
+    reply = sim.parse_response(t.slave.read(999))
+    assert reply["cs_ok"] and not reply["is_burst"]            # DLL006
 
 
 def test_fake_slave_without_power_is_silent_and_starts_cold():
