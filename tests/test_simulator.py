@@ -303,6 +303,38 @@ def test_runner_sends_delimiter_and_expansion_bytes():
   assert sent[1].lstrip(b"\xff")[:1] == b"\xa6"
 
 
+def test_runner_sends_a_complete_frame_of_the_step():
+  without_preambles = lambda saved: b"\xf0\x3f" + sim.build_short_frame(saved["c0"][13], 0, preamble_count=0)
+  _r, results, sent = _run_steps([
+    {"label": "c0", "cmd": 0, "save_as": "c0"},
+    {"label": "bytes", "cmd": 0, "frame": b"\xff\xff\x02\x80\x00\x00\x82"},
+    {"label": "long", "cmd": 0, "use_long": True, "frame": sim.build_long_frame(UNIQUE_ADDR, 0)},
+    {"label": "made from an answer", "cmd": 0, "frame": without_preambles, "expect_no_response": True},
+    {"label": "nothing saved", "cmd": 0, "frame": lambda saved: saved["gone"]},
+  ], FakeSlave())
+  assert sent[1:] == [b"\xff\xff\x02\x80\x00\x00\x82", sim.build_long_frame(UNIQUE_ADDR, 0),
+                      b"\xf0\x3f\x02\x83\x00\x00\x81"]
+  assert [ok for ok, r in results[:4]] == [True] * 4, results
+  assert results[4] == (False, "no saved value 'gone' to send (the earlier read failed)")
+
+
+def test_request_start_finds_the_frame_behind_other_bytes():
+  one = sim.build_long_frame(UNIQUE_ADDR, 1)
+  body = one.lstrip(b"\xff")
+  inner = sim.build_long_frame(UNIQUE_ADDR, 3, one)               # the data is a whole request
+  for lead in (b"", b"\xff" * 5, b"\xff\xff\xff\x07\xff\xff", bytes(5), _resp(cmd=3)[0] + b"\xff" * 5,
+               b"\xf0\x3f\xcf",                     # these three XOR to 0: no frame of type 0
+               b"\xfe" * 5):                        # the last four XOR to 0: no ACK with expansion bytes
+    assert sim.request_start(lead + body) == len(lead), lead.hex()
+  assert sim.request_start(inner) == 5
+  burst = sim.build_long_frame(UNIQUE_ADDR, 1, bytes(7), delimiter=0x81)
+  assert sim.request_start(_resp(cmd=3)[0] + burst) == len(_resp(cmd=3)[0]) + 5      # no request at all
+  # no frame with a correct check byte: the first byte that is no preamble
+  assert sim.request_start(_bad_check(one)) == 5
+  assert sim.request_start(one[:-3]) == 5
+  assert sim.request_start(b"\xff\xff") == 2 and sim.request_start(b"") == 0
+
+
 def test_extract_reply_strips_echo_of_request():
   req = sim.build_short_frame(0, 1, b"", 5, "primary")
   raw, _ = _resp(cmd=1)
@@ -311,6 +343,44 @@ def test_extract_reply_strips_echo_of_request():
   assert sim.extract_reply(req, req) == b""                             # echo only = silence
   assert sim.extract_reply(b"\xff\xff\xff", req) == b""
   assert sim.extract_reply(raw, req) == raw                             # no echo
+
+
+@pytest.mark.parametrize("lead", [b"\xff" * 5, b"\xf0\x3f\xcf", b"\xff\xff\xff\x07", b"\xfe" * 5,
+                                  _resp(cmd=3)[0] + b"\xff" * 5], ids=lambda b: b[:5].hex())
+def test_extract_reply_strips_an_echo_that_lost_its_first_bytes(lead):
+  # a modem that is still changing direction does not hear the beginning of our own frame
+  req = lead + sim.build_short_frame(0, 1, delimiter=0x01 if len(lead) > 5 else 0x02).lstrip(b"\xff")
+  raw, _ = _resp(cmd=1)
+  for lost in range(len(lead) + 1):
+    assert sim.extract_reply(req[lost:] + raw, req) == raw, lost
+    assert sim.extract_reply(req[lost:], req) == b"" and sim.stray_bytes(req[lost:], req) == b"", lost
+
+
+@pytest.mark.parametrize("stray", [b"\x7e", b"\x00\x7e", b"\xff\x7e"], ids=lambda b: b.hex())
+def test_extract_reply_drops_stray_bytes_in_front_of_the_answer(stray):
+  req = sim.build_short_frame(0, 1)
+  raw, _ = _resp(cmd=1)
+  for received in (stray + raw, req + stray + raw):                     # the second through an echoing modem
+    assert sim.extract_reply(received, req) == raw
+    assert sim.stray_bytes(received, req) == stray
+  assert sim.stray_bytes(raw, req) == sim.stray_bytes(req + raw, req) == b""
+
+
+def test_a_stray_byte_or_two_are_no_answer_but_a_damaged_frame_is():
+  req = sim.build_short_frame(0, 1)
+  for stray in (b"\x7e", b"\x7e\xff", b"\x12\x34", b"\xff\xff\xff"):
+    assert sim.extract_reply(stray, req) == b"" and sim.stray_bytes(stray, req) == stray
+  damaged = _resp(cmd=1)[0].replace(b"\x06", b"\x4e")                   # no delimiter of an answer
+  assert sim.extract_reply(damaged, req) == damaged and sim.stray_bytes(damaged, req) == b""
+
+
+def test_runner_names_stray_bytes_without_judging_them():
+  silent = {"label": "c1", "cmd": 1, "expect_no_response": True}
+  info = " | info: Stray bytes received after the request: 7e."
+  _r, results, _sent = _run_steps([{"label": "c0", "cmd": 0, "save_as": "c0"}, silent], FakeSlave(stray=b"\x7e"))
+  assert results == [(True, "OK (RC 0, status 0x20)" + info), (True, "silent (expected)" + info)]
+  _r, results, _sent = _run_steps([{"label": "c0", "cmd": 0}], FakeSlave(poll_addr=7, stray=b"\x7e"))
+  assert results == [(False, "no response" + info)]
 
 
 def test_parse_response_without_preambles():
@@ -525,13 +595,26 @@ def test_scenario_restores_device_configuration(prefix):
   assert after["ccflag"] == 0      # both masters' Config Changed cleared again
 
 
-@pytest.mark.parametrize("echo", [True, "short"])
+@pytest.mark.parametrize("echo", [True, "short", 3])
 @pytest.mark.parametrize("prefix", NUMBERS)
 def test_scenario_passes_through_echoing_modem(prefix, echo):
   # Half-duplex modem echoing our request: silence checks must still work
   slave = FakeSlave(echo=echo)
   ok, fail, results = run_scenario(scenario(prefix), slave)
   assert fail == 0, failures(results)
+
+
+@pytest.mark.parametrize("prefix", NUMBERS)
+def test_scenario_passes_with_a_stray_byte_after_each_request(prefix):
+  ok, fail, results = run_scenario(scenario(prefix), FakeSlave(stray=b"\x7e"))
+  assert fail == 0, failures(results)
+
+
+@pytest.mark.parametrize("prefix", NUMBERS)
+def test_only_dll035_counts_a_stray_0xff_as_a_preamble(prefix):
+  # what the receiver of the HART Test System recorded with firmware V2.37
+  _ok, _fail, results = run_scenario(scenario(prefix), FakeSlave(stray=b"\x7e\xff"))
+  assert {lbl.split("]")[0] for i, lbl, r in failures(results)} == ({"[DLL035"} if prefix == "21" else set())
 
 
 @pytest.mark.parametrize("name", list(SCENARIOS))
@@ -1170,6 +1253,19 @@ def test_worker_decodes_by_reply_command():
   assert got[0]["cmd"] == 1 and "PV unit code" in got[0]["_decoded"]
 
 
+def test_worker_names_stray_bytes():
+  answer = FakeSlave()._handle(sim.build_short_frame(0, 0))
+  got = []
+  for received in (b"\x7e", b"\x7e" + answer, answer):
+    worker = sim.HartWorker()
+    worker._port, worker._timeout = CannedPort(received), 0.01
+    worker.response_ready.connect(got.append)
+    worker._process((0, 0, b"", False, None, "Cmd0"))
+  assert got[0]["error"] == "No response. Stray bytes received after the request: 7e."
+  assert got[1]["cmd"] == 0 and got[1]["_stray"] == b"\x7e"
+  assert got[2]["cmd"] == 0 and not got[2]["_stray"]
+
+
 def test_worker_refuses_long_frame_without_unique_id():
   slave = FakeSlave()
   slave.is_open = True
@@ -1218,22 +1314,21 @@ def test_parse_response_and_evaluate_step_use_command_specific_text():
 # ---------------------------------------------------------------------------
 
 class TimedPort:
-  """The reply becomes readable `latency_s` after the request has left the
-  wire. native=True: write() blocks until the frame is sent (native UART);
+  """`received` = [(seconds after the request has left the wire, bytes)], in this
+  order. native=True: write() blocks until the frame is sent (native UART);
   False: it returns at once (USB adapter buffers the frame). Runs on the
   simulator's clock, like the exchange it times."""
   is_open = True
 
-  def __init__(self, reply, latency_s, native):
-    self.reply, self.latency_s, self.native = reply, latency_s, native
-    self.t_ready, self.taken = None, False
+  def __init__(self, received, native=False):
+    self.received, self.native, self.sent_at = list(received), native, None
 
   def write(self, frame):
     t0 = sim.time.perf_counter()
     on_wire = len(frame) * sim.HART_BITS_PER_CHAR / sim.HART_BAUD
     if self.native:
       sim.time.sleep(on_wire)
-    self.t_ready = t0 + on_wire + self.latency_s
+    self.sent_at = t0 + on_wire
     return len(frame)
 
   def flush(self):
@@ -1242,24 +1337,95 @@ class TimedPort:
   def reset_input_buffer(self):
     pass
 
+  def _ready(self):
+    return [data for at, data in self.received if sim.time.perf_counter() >= self.sent_at + at]
+
   @property
   def in_waiting(self):
-    ready = self.t_ready is not None and sim.time.perf_counter() >= self.t_ready
-    return len(self.reply) if ready and not self.taken else 0
+    return sum(map(len, self._ready()))
 
   def read(self, n):
-    self.taken = True
-    return self.reply
+    ready = self._ready()
+    del self.received[:len(ready)]
+    return b"".join(ready)
+
+
+CMD1 = sim.build_long_frame(UNIQUE_ADDR, 1)
+CMD1_REPLY = FakeSlave()._handle(CMD1)
+
+
+@pytest.fixture
+def since_request(monkeypatch):
+  """Seconds since the last byte of CMD1, sent at time 0, has left the wire."""
+  monkeypatch.setattr(sim, "frame_tx_time_s", _REAL_TX_TIME)
+  return lambda: sim.time.perf_counter() - _REAL_TX_TIME(CMD1)
 
 
 @pytest.mark.parametrize("native", [False, True], ids=["usb_adapter", "native_uart"])
-def test_latency_measured_from_end_of_transmission(monkeypatch, native):
-  monkeypatch.setattr(sim, "frame_tx_time_s", _REAL_TX_TIME)
-  frame = sim.build_long_frame(UNIQUE_ADDR, 1)
-  reply = FakeSlave()._handle(frame)
-  got, latency_ms, _raw = sim.hart_exchange(TimedPort(reply, 0.150, native), frame, 1.0)
-  assert got == reply
+def test_latency_measured_from_end_of_transmission(since_request, native):
+  got, latency_ms, _raw = sim.hart_exchange(TimedPort([(0.150, CMD1_REPLY)], native), CMD1, 1.0)
+  assert got == CMD1_REPLY
   assert abs(latency_ms - 150) < 20, latency_ms
+
+
+# The receiver of a half-duplex modem may pick up a byte or two while the line settles
+# after our own request, long before the device answers (BUOS V2.38: after 47 ms)
+
+@pytest.mark.parametrize("stray", [[(0.004, b"\x7e")], [(0.004, b"\x7e"), (0.013, b"\x00")],
+                                   [(0.010, b"\x12\x34\x56\x78")]], ids=["1 byte", "2 bytes", "4 bytes"])
+@pytest.mark.parametrize("answer_at", [0.056, 0.250], ids=["56 ms", "250 ms"])
+def test_stray_bytes_do_not_end_the_wait_for_the_answer(since_request, answer_at, stray):
+  port = TimedPort(stray + [(answer_at, CMD1_REPLY)])
+  got, latency_ms, _raw = sim.hart_exchange(port, CMD1, 1.0)
+  assert got == CMD1_REPLY
+  assert abs(latency_ms - answer_at * 1000) < 25, latency_ms       # of the answer, not of the stray byte
+  assert since_request() < answer_at + 0.1                         # and nothing is waited for after it
+
+
+def test_stray_bytes_alone_are_no_response(since_request):
+  got, latency_ms, raw = sim.hart_exchange(TimedPort([(0.004, b"\x7e\xff")]), CMD1, 1.0)
+  assert got == b"" and raw == b"\x7e\xff"
+  assert latency_ms >= 1000                                        # a slow answer could still have come
+
+
+def test_abort_does_not_wait_longer_because_of_a_stray_byte(since_request):
+  import threading
+  hurry = threading.Event()
+  hurry.set()
+  got, _latency, _raw = sim.hart_exchange(TimedPort([(0.004, b"\x7e")]), CMD1, 2.0, hurry_evt=hurry)
+  assert got == b"" and sim.NO_ANSWER_S <= since_request() < sim.NO_ANSWER_S + 0.05
+
+
+def test_damaged_answer_ends_the_exchange_after_the_slave_time_out(since_request):
+  # its first bytes are lost, so it cannot be told from stray bytes before the line stays silent
+  damaged = CMD1_REPLY.lstrip(b"\xff")[1:]
+  got, latency_ms, _raw = sim.hart_exchange(TimedPort([(0.056, damaged)]), CMD1, 2.0)
+  assert got == damaged and abs(latency_ms - 56) < 20
+  assert since_request() < sim.NO_ANSWER_S + 0.1
+
+
+def _byte_by_byte(start, data):
+  return [(start + i * sim.HART_BITS_PER_CHAR / sim.HART_BAUD, bytes([b])) for i, b in enumerate(data)]
+
+
+@pytest.mark.parametrize("start", [0.056, 0.250, 0.480], ids=["56 ms", "250 ms", "480 ms"])
+def test_answer_that_has_begun_before_the_time_out_is_read_to_its_end(since_request, start):
+  answer = b"\xff" * 20 + FakeSlave()._handle(sim.build_long_frame(UNIQUE_ADDR, 20)).lstrip(b"\xff")
+  on_line = _byte_by_byte(start, answer)                            # 62 characters, 570 ms
+  got, latency_ms, _raw = sim.hart_exchange(TimedPort(on_line), CMD1, 0.5)
+  assert got == answer and abs(latency_ms - start * 1000) < 25
+  assert since_request() < on_line[-1][0] + 0.15
+
+
+def test_time_out_without_an_answer_is_not_exceeded(since_request):
+  got, _latency, _raw = sim.hart_exchange(TimedPort(_byte_by_byte(0.560, CMD1_REPLY)), CMD1, 0.5)
+  assert got == b"" and since_request() < 0.52
+
+
+def test_noise_without_an_end_does_not_keep_the_exchange_going(since_request):
+  noise = _byte_by_byte(0.0, b"\x55" * 1000)                         # 9 s
+  sim.hart_exchange(TimedPort(noise), CMD1, 0.5)
+  assert 0.5 + sim.MAX_ANSWER_S <= since_request() < 0.5 + sim.MAX_ANSWER_S + 0.1
 
 
 def test_long_tag_strips_nul_and_space_padding():

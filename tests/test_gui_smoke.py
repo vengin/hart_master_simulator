@@ -478,6 +478,32 @@ def test_annotation_of_a_frame_with_expansion_bytes(window):
                            "CMD", "CNT", "D0", "CS"]
 
 
+@pytest.mark.parametrize("lead, names", [
+  (b"\xf0\x3f\xcf\xff", "?? ?? ?? PRE"),
+  (b"\xff\xff\xff\x07\xff\xff", "PRE PRE PRE ?? PRE PRE"),
+  (bytes(5), "?? ?? ?? ?? ??"),
+], ids=lambda value: value.hex() if isinstance(value, bytes) else "")
+def test_annotation_of_a_request_behind_other_bytes(window, lead, names):
+  frame = lead + sim.build_short_frame(0, 0, preamble_count=0)
+  _, line = window._get_aligned_annotations(frame, "TX")
+  assert line.split() == names.split() + "DLM ADR CMD CNT CS".split()
+
+
+def test_stray_bytes_of_a_manual_reply_are_named_in_the_log(app, window):
+  slave = FakeSlave(stray=b"\x7e")
+  slave.is_open = True
+  window._worker._port, window._connected = slave, True
+  window._worker._process((0, 0, b"", False, None, "Cmd0"))
+  app.processEvents()
+  assert "Stray bytes received after the request: 7e." in "\n".join(window._session_log)
+
+
+def test_hint_for_a_missing_answer_is_shown_also_with_stray_bytes(app, window):
+  name = next(n for n in SCENARIOS if n.startswith("10 - "))
+  _run_in_gui(app, window, name, FakeSlave(poll_addr=7, stray=b"\x7e"))
+  assert "check: baud/parity" in window._scenario_hints.toPlainText()
+
+
 def test_frame_log_is_bounded_by_qt_block_limit(app, window):
   assert window._log.document().maximumBlockCount() >= 10000
 

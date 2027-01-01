@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import re
 import time
 import struct
 import threading
@@ -74,6 +75,14 @@ HART_STO_CHARS = 28
 HART_STO_MS = HART_STO_CHARS * HART_BITS_PER_CHAR / HART_BAUD * 1000.0
 NO_ANSWER_S = HART_STO_MS / 1000.0 + 0.05   # ... as seen here, behind a USB adapter
 
+# Longer than any frame (20 preambles, 255 data bytes): an answer that begins before the
+# time-out is read to its end, but noise must not go on for ever
+MAX_ANSWER_S = 300 * HART_BITS_PER_CHAR / HART_BAUD
+
+# The receiver of a half-duplex modem may pick up a false byte or two while the line
+# settles after our own request (the HART Test System records them too). No more than
+# this many bytes, 0xFF not counted, are no answer: the shortest one has 7.
+MAX_STRAY_BYTES = 2
 
 # Response code byte with bit 7 set = communication error summary
 COMM_STATUS_BITS = {
@@ -198,35 +207,41 @@ def build_long_frame(unique_id: bytes, command: int, data: bytes = b"",
   return _build_frame(delimiter, addr_bytes, command, data, preamble_count, expansion)
 
 
+def request_start(sent: bytes) -> int:
+  """Index of the delimiter in what we sent: data link layer tests put other bytes, or
+  the frame of another device, in front of the request. It is the first STX delimiter (then
+  the first one of a slave) from which the rest is one complete frame with a correct check
+  byte; if there is none, the first byte that is no preamble."""
+  first = len(sent) - len(sent.lstrip(b"\xff"))
+  for frame_types in ((FRAME_STX,), (FRAME_ACK, FRAME_BACK)):
+    for i in range(first, len(sent)):
+      if sent[i] & 0x07 in frame_types:
+        count_at = i + (7 if sent[i] & DELIM_LONG_BIT else 3) + (sent[i] >> DELIM_EXPANSION_SHIFT & 0x03)
+        if count_at < len(sent) and count_at + sent[count_at] + 2 == len(sent) and not calc_checksum(sent[i:]):
+          return i
+  return first
+
+
+def _preamble_runs(raw: bytes) -> list[tuple[int, int]]:
+  """(index of the byte after it, length) of every run of 0xFF in front of another byte."""
+  return [(m.end(), m.end() - m.start()) for m in re.finditer(rb"\xff+(?=[^\xff])", raw)]
+
+
+def _answer_start(raw: bytes) -> tuple[int, int] | None:
+  """(delimiter index, preamble count) of the first slave frame (ACK or BACK) that
+  follows at least 2 preambles, or None. A half-duplex modem may echo our own STX
+  request first; that echo is skipped, like stray bytes."""
+  for i, preambles in _preamble_runs(raw):
+    if preambles >= 2 and raw[i] & 0x07 in (FRAME_ACK, FRAME_BACK):
+      return i, preambles
+  return None
+
+
 def _find_frame_start(raw: bytes) -> tuple[int, int]:
-  """Return (delimiter index, preamble count) of the first slave frame (ACK or
-  BACK) that follows at least 2 preambles. A half-duplex modem may echo our own
-  STX request first; that echo is skipped. Falls back to the first non-preamble
-  byte (old behaviour) if no ACK/BACK frame is found."""
-  first = None
-  i = 0
-  while i < len(raw):
-    if raw[i] != 0xFF:
-      i += 1
-      continue
-    j = i
-    while j < len(raw) and raw[j] == 0xFF:
-      j += 1
-    if j >= len(raw):
-      break
-    if first is None:
-      first = (j, j - i)
-    if (j - i) >= 2 and (raw[j] & 0x07) in (FRAME_ACK, FRAME_BACK):
-      return j, j - i
-    i = j + 1
-  if first is not None:
-    return first
-  # No 0xFF run at all (e.g. the modem dropped every preamble): fall back to
-  # the first non-preamble byte, as the old parser did
-  k = 0
-  while k < len(raw) and raw[k] == 0xFF:
-    k += 1
-  return k, k
+  """_answer_start(), or the first byte after a preamble if there is no slave frame. No
+  preamble at all (the modem dropped every one): the first byte."""
+  leading = len(raw) - len(raw.lstrip(b"\xff"))
+  return _answer_start(raw) or next(iter(_preamble_runs(raw)), (leading, leading))
 
 
 def parse_response(raw: bytes) -> dict | None:
@@ -297,6 +312,7 @@ def parse_response(raw: bytes) -> dict | None:
       "status_text": status_text,
       "dev_flags": dev_flags,
       "payload": payload,
+      "trailing": raw[data_start + byte_count + 1:],     # received after the check byte
       "checksum_byte": checksum_byte,
       "expected_cs": expected_cs,
       "cs_ok": cs_ok,
@@ -307,17 +323,35 @@ def parse_response(raw: bytes) -> dict | None:
     return {"error": str(e), "raw": raw}
 
 
+def _split_received(raw: bytes, request: bytes) -> tuple[bytes, bytes]:
+  """(stray bytes, the slave's answer) in what was received. A half-duplex modem may
+  echo our own request on RX (possibly with a different number of preambles, or
+  without its first bytes); a leading echo is removed."""
+  at = request_start(request)
+  k = raw.find(request[at:]) if at < len(request) else -1
+  if k >= 0 and request[:at].endswith(raw[:k].lstrip(b"\xff")):
+    raw = raw[k + len(request) - at:]
+  start = _answer_start(raw)
+  if start:
+    k = start[0] - start[1]
+    return raw[:k], raw[k:]
+  # damaged beyond recognition, but still an answer?
+  return (b"", raw) if len(raw) - raw.count(0xFF) > MAX_STRAY_BYTES else (raw, b"")
+
+
 def extract_reply(raw: bytes, request: bytes) -> bytes:
-  """Return the slave's part of `raw`. A half-duplex modem may echo our own
-  request on RX (possibly with a different number of preambles); a leading
-  echo is removed. Returns b"" if nothing but the echo / preambles arrived."""
-  if not raw:
-    return b""
-  body = request.lstrip(b"\xff")
-  k = raw.find(body) if body else -1
-  if k >= 0 and not raw[:k].strip(b"\xff"):
-    raw = raw[k + len(body):]
-  return raw if raw.strip(b"\xff") else b""
+  """The slave's answer in what was received after `request`, from its first preamble on;
+  b"" if nothing but an echo of the request, preambles or stray bytes arrived."""
+  return _split_received(raw, request)[1]
+
+
+def stray_bytes(raw: bytes, request: bytes) -> bytes:
+  """Bytes received in front of the slave's answer, or instead of one."""
+  return _split_received(raw, request)[0]
+
+
+def _stray_remark(stray: bytes) -> str:
+  return f"Stray bytes received after the request: {stray.hex(' ')}."
 
 
 def frame_tx_time_s(frame: bytes) -> float:
@@ -329,8 +363,10 @@ def hart_exchange(port, frame: bytes, timeout_s: float,
                   stop_evt: threading.Event | None = None,
                   hurry_evt: threading.Event | None = None) -> tuple[bytes, float, bytes]:
   """Send `frame`, collect the answer. Returns (reply, latency_ms, raw):
-  reply = slave bytes without any echo of the request (b"" = no response),
-  latency from end of our transmission to the first reply byte.
+  reply = slave bytes without any echo of the request or stray bytes in front
+  (b"" = no response), latency from end of our transmission to the first reply
+  byte, raw = everything received.
+  An answer must begin within `timeout_s`; it is then read to its end.
   Setting `stop_evt` ends the exchange at once (disconnect). Setting `hurry_evt`
   (ABORT) ends it as soon as the line is free for the next request: an answer that
   has begun is read to its end, one that is overdue is not waited for."""
@@ -358,13 +394,16 @@ def hart_exchange(port, frame: bytes, timeout_s: float,
       chunk = port.read(waiting)
       arrivals.append((len(raw), t_seen))
       raw += chunk
+      deadline = max(deadline, min(t_seen + 0.2, t_tx_end + timeout_s + MAX_ANSWER_S))
       time.sleep(0.02)
-    elif extract_reply(raw, frame):
-      time.sleep(0.05)
+      continue
+    reply = extract_reply(raw, frame)
+    overdue = time.perf_counter() > t_tx_end + NO_ANSWER_S
+    if reply and (_answer_start(reply) or overdue):
+      time.sleep(0.05)               # 50 ms of silence: the answer is complete
       if not port.in_waiting:
         break
-    elif (hurry_evt is not None and hurry_evt.is_set()
-          and time.perf_counter() > t_tx_end + NO_ANSWER_S):
+    elif overdue and hurry_evt is not None and hurry_evt.is_set():
       break
     else:
       time.sleep(0.005)              # waiting for the first byte: fine-grained
@@ -761,12 +800,14 @@ class HartWorker(QThread):
 
       self.frame_logged.emit("TX", label, frame, 0.0)
       with self.io_lock:
-        raw, latency_ms, _wire = hart_exchange(port, frame, self._timeout,
-                                               stop_evt=self._cancel)
+        raw, latency_ms, received = hart_exchange(port, frame, self._timeout,
+                                                  stop_evt=self._cancel)
+      stray = stray_bytes(received, frame)
       self.frame_logged.emit("RX", label, raw, latency_ms)
 
       parsed = parse_response(raw)
       if parsed:
+        parsed["_stray"] = stray
         parsed["_command"] = command
         parsed["_label"] = label
         parsed["_latency_ms"] = latency_ms
@@ -776,7 +817,8 @@ class HartWorker(QThread):
           decoded = decode_response(parsed["cmd"], parsed.get("payload", b""))
           if decoded:
             parsed["_decoded"] = decoded
-      self.response_ready.emit(parsed or {"error": "No response", "_label": label})
+      no_response = "No response" + (". " + _stray_remark(stray) if stray else "")
+      self.response_ready.emit(parsed or {"error": no_response, "_label": label})
 
     except Exception as e:
       self.error_occurred.emit(f"IO error: {e}")
@@ -874,9 +916,12 @@ LOG_AUTO_BAND_BG = "#14213d"
 #   broadcast            bool         long frame to the Broadcast Address
 #   delimiter            int          send this delimiter instead of 0x02 / 0x82
 #   expansion            bytes        0-3 expansion bytes after the address
+#   frame                ref          send exactly these bytes, preambles included;
+#                                     cmd, use_long and master only say what the
+#                                     answer must look like
 #   _addr                int          polling address instead of the GUI's
 #   _corrupt_cs          bool         send a wrong check byte
-#   timeout              float        wait at most this long for an answer (can
+#   timeout              float        an answer must begin within this time (can
 #                                     only shorten the timeout set in the GUI)
 #   retries / retry_delay int / float resend while there is no response
 #   manual               str          no frame: ask the operator, wait for OK
@@ -894,6 +939,10 @@ STEP_EXPECT_KEYS = ("expect_rc", "reject_rc", "check", "expect_status_set",
 # Separates an informational remark (warning that does not fail the step) from
 # the result text in evaluate_step()'s reason.
 INFO_SEP = " | info: "
+
+
+def add_info(reason: str, text: str) -> str:
+  return reason + (" " if INFO_SEP in reason else INFO_SEP) + text
 
 
 def resolve_ref(ref, saved: dict) -> bytes:
@@ -1163,11 +1212,12 @@ class ScenarioRunner(QThread):
     self._manual_ok = ok
     self._manual_event.set()
 
-  def _exchange(self, frame: bytes, timeout: float) -> tuple[bytes, float]:
+  def _exchange(self, frame: bytes, timeout: float) -> tuple[bytes, float, bytes]:
+    """(answer, latency in ms, stray bytes)"""
     with self._io_lock:
-      reply, latency_ms, _wire = hart_exchange(self._port, frame, timeout, stop_evt=self._stop_evt,
-                                               hurry_evt=self._wake_evt)
-    return reply, latency_ms
+      reply, latency_ms, received = hart_exchange(self._port, frame, timeout, stop_evt=self._stop_evt,
+                                                  hurry_evt=self._wake_evt)
+    return reply, latency_ms, stray_bytes(received, frame)
 
   def _request_data(self, step: dict) -> bytes:
     """Request data of a step: fixed bytes or taken from saved responses."""
@@ -1180,6 +1230,18 @@ class ScenarioRunner(QThread):
     if "data_from" in step:
       return resolve_ref(step["data_from"], self._saved)
     return step.get("data", b"")
+
+  def _request(self, step: dict, uid: bytes | None) -> bytes:
+    """The bytes to send; uid: long address, None = short frame.
+    KeyError(name) if a saved response that they are made from is missing."""
+    if "frame" in step:
+      return resolve_ref(step["frame"], self._saved)
+    args = (step["cmd"], self._request_data(step), step.get("preambles") or self._preambles,
+            step.get("master", "primary"))
+    opts = {k: step[k] for k in ("delimiter", "expansion") if k in step}
+    if uid is not None:
+      return build_long_frame(uid, *args, **opts)
+    return build_short_frame(step.get("_addr", self._poll_addr), *args, **opts)
 
   def _run_manual(self, idx: int, step: dict) -> tuple[bool, str]:
     self._manual_ok = False
@@ -1224,8 +1286,6 @@ class ScenarioRunner(QThread):
 
       cmd      = step["cmd"]
       use_long = step.get("use_long", False)
-      preambles = step.get("preambles") or self._preambles
-      master   = step.get("master", "primary")
       delay_pre  = step.get("delay_pre", 0.3)
       delay_post = step.get("delay_post", 0.2)
       corrupt_cs        = step.get("_corrupt_cs", False)
@@ -1239,15 +1299,6 @@ class ScenarioRunner(QThread):
         continue
 
       try:
-        try:
-          data = self._request_data(step)
-        except KeyError as ex:
-          fail_count += 1
-          self.step_result.emit(idx, False,
-            f"no saved value '{ex.args[0]}' to send (the earlier read failed)")
-          continue
-
-        frame_opts = {k: step[k] for k in ("delimiter", "expansion") if k in step}
         uid = None
         if use_long:
           uid = BROADCAST_UNIQUE_ID if step.get("broadcast") else self._unique_id
@@ -1255,9 +1306,13 @@ class ScenarioRunner(QThread):
             fail_count += 1
             self.step_result.emit(idx, False, "no unique ID known - run a Cmd0 step first")
             continue
-          frame = build_long_frame(uid, cmd, data, preambles, master, **frame_opts)
-        else:
-          frame = build_short_frame(step_addr, cmd, data, preambles, master, **frame_opts)
+        try:
+          frame = self._request(step, uid)
+        except KeyError as ex:
+          fail_count += 1
+          self.step_result.emit(idx, False,
+            f"no saved value '{ex.args[0]}' to send (the earlier read failed)")
+          continue
 
         if corrupt_cs:
           frame = frame[:-1] + bytes([frame[-1] ^ 0xFF])
@@ -1265,7 +1320,7 @@ class ScenarioRunner(QThread):
         timeout = min(step.get("timeout", self._timeout), self._timeout)
         attempts = 1 + (0 if expect_no_resp else step.get("retries", 0))
         for attempt in range(attempts):
-          raw, latency_ms = self._exchange(frame, timeout)
+          raw, latency_ms, stray = self._exchange(frame, timeout)
           parsed = parse_response(raw)
           answered = bool(raw)
           if restore:                   # repeated until the answer arrives intact
@@ -1284,7 +1339,9 @@ class ScenarioRunner(QThread):
         ok, reason = evaluate_step(step, raw, parsed, self._poll_addr, self._saved,
                                    request_uid=uid)
         if ok and restore and attempt:
-          reason += (" " if INFO_SEP in reason else INFO_SEP) + f"The request was sent {attempt + 1} times."
+          reason = add_info(reason, f"The request was sent {attempt + 1} times.")
+        if stray:
+          reason = add_info(reason, _stray_remark(stray))
         if ok and parsed and parsed.get("ok"):
           if "save_as" in step:
             self._saved[step["save_as"]] = parsed.get("payload", b"")
@@ -2262,6 +2319,8 @@ class HartMasterSim(QMainWindow):
     ]
     if parsed["dev_flags"]:
       lines.append((f"     Device: {', '.join(parsed['dev_flags'])}", LOG_INFO_COLOR))
+    if parsed.get("_stray"):
+      lines.append((f"     {_stray_remark(parsed['_stray'])}", LOG_INFO_COLOR))
     req = parsed.get("_command")
     if req is not None and req != cmd:
       lines.append((f"     ⚠ Reply is for Cmd{cmd}, request was Cmd{req}", LOG_RX_ERR_COLOR))
@@ -2318,15 +2377,10 @@ class HartMasterSim(QMainWindow):
 
 
   def _get_aligned_annotations(self, data: bytes, direction: str) -> tuple[str, str]:
-    raw_tokens = []
-    ann_tokens = []
-    i = 0
-
-    # Preambles
-    while i < len(data) and data[i] == 0xFF:
-      raw_tokens.append(f"{data[i]:02X}")
-      ann_tokens.append("PRE")
-      i += 1
+    # Preambles; some data link layer tests send other bytes in front of the delimiter too
+    i = request_start(data) if direction == "TX" else len(data) - len(data.lstrip(b"\xff"))
+    raw_tokens = [f"{b:02X}" for b in data[:i]]
+    ann_tokens = ["PRE" if b == 0xFF else "??" for b in data[:i]]
 
     if i < len(data):
       delimiter = data[i]
@@ -3147,7 +3201,7 @@ class HartMasterSim(QMainWindow):
       result_text = f"✗ {reason}"
       result_color = "#f87171"
       hint = reason
-      if reason == "no response":
+      if reason.split(INFO_SEP)[0] == "no response":
         hint = "No response - check: baud/parity (1200 8O1), preamble count, address, wiring."
       elif reason.startswith("got a response"):
         hint = ("Slave responded where silence is expected (see the hint of this step above).\n"
