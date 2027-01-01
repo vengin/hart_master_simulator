@@ -1636,7 +1636,9 @@ class HartMasterSim(QMainWindow):
     self._spin_timeout.setValue(2.0)
     self._spin_timeout.setSingleStep(0.5)
     self._spin_timeout.setToolTip(
-      "Response timeout for manual commands, auto-poll and scenario steps")
+      "Time in which an answer must begin; it is then read to its end, however long it is.\n"
+      "A HART device begins within 0.26 s: even 0.5 s cuts no answer off, it only shortens\n"
+      "the wait where no device answers. For manual commands, auto-poll and scenarios.")
     layout.addWidget(self._spin_timeout, 3, 1, 1, 2)
 
     # Changes apply to the next request, also while connected
