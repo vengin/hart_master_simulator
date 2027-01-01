@@ -614,6 +614,19 @@ def test_hint_for_a_missing_answer_is_shown_also_with_stray_bytes(app, window):
   assert "check: baud/parity" in window._scenario_hints.toPlainText()
 
 
+def test_scenario_log_is_not_shaded_like_the_live_frame_before_it(app, window):
+  def shade(block):
+    return block.blockFormat().background()
+  window._on_frame_logged("TX", "DEV LIVE Cmd3 #1", sim.build_short_frame(0, 3), 0.0)
+  log = window._log.document()
+  assert shade(log.lastBlock().previous()).color().name() == sim.LOG_AUTO_BAND_BG
+  first = log.blockCount()
+  _run_in_gui(app, window, next(n for n in SCENARIOS if n.startswith("10 - ")), FakeSlave())
+  lines = [log.findBlockByNumber(i) for i in range(first, log.blockCount())]
+  assert len(lines) > 50
+  assert [b.text() for b in lines if shade(b).style() != sim.Qt.NoBrush] == []
+
+
 def test_frame_log_is_bounded_by_qt_block_limit(app, window):
   assert window._log.document().maximumBlockCount() >= 10000
 

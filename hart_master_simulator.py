@@ -3013,6 +3013,7 @@ class HartMasterSim(QMainWindow):
     if not self._port_ready():
       return
     self._stop_autopoll()               # the run needs the bus to itself
+    self._log_band = None               # the last Live frame may have been a shaded one
 
     import random
     names = list(names)
@@ -3216,6 +3217,7 @@ class HartMasterSim(QMainWindow):
     self._run_all_step = idx
     if self._run_all_queue is not None:             # not aborted
       self._update_run_all_summary()
+    self._log_band = None      # a Live frame may still have come after the start of the run
     if idx > 0:
       self._append_log("")     # Add empty line before each new step
     self._log_info(f"  [{idx+1}] {label}")
