@@ -134,7 +134,7 @@ One independent review of the whole change (19 findings, each checked against th
 
 **Interfaces - Produces:** `hart_exchange(port, frame, timeout_s, stop_evt=None, hurry_evt=None)`: `stop_evt` ends the exchange at once, `hurry_evt` only once no answer has begun after 306 ms. `ScenarioRunner`: `_skip_evt` (ABORT / Cancel: only the restore steps are left), `_stop_evt` (disconnect: nothing is sent any more). `_if_known(name, value)`: a ref that needs the saved original.
 
-- [x] **Lost answers, ABORT, Cancel** leave no test value in the device: test values depend on the saved original; restore steps are not interrupted and are repeated until they are answered (after a power cycle for up to 45 s).
+- [x] **Lost answers, ABORT, Cancel** leave no test value in the device: test values depend on the saved original; restore steps are not interrupted and are repeated without an answer, twice at most (after a power cycle for up to 45 s).
 - [x] **Faulty devices that passed:** RC 0 is the default; HART revision, Cmd9 / 12 / 13 / 14 data, short writes that are stored (UAL003E), More Status Available without a Cmd48 bit (FP 3540).
 - [x] **Correct devices that failed:** scenario 20 with loop current signaling off or its test serial number stored; scenario 23 if OK came later than 18 s after the power-up (now 23 s; the prompt asks for 15 s).
 - [x] **Report generator:** logs with missing or cut-off answers; statements that the log does not support.
@@ -148,3 +148,18 @@ One independent review of the whole change (19 findings, each checked against th
 - [x] V2.37 (firmware tree): every scenario passes. V2.36 (scratch copy): only the steps named in task 8 fail.
 - [x] Real-time runs of 17, 21 and 22 over the emulator's TCP port: silent steps, duration.
 - [x] Remove `tests/__pycache__/`; `git status` shows only the intended files.
+
+### Task 12: Firmware V2.38 and the second report
+
+The report of 2026-12-31 has a DLL test matrix (Appendix C) that says what every test sends, and firmware V2.38 answers later (first preamble about 47 ms after the request). Checked first, without any change: all 582 tests pass on V2.38; the UAL and CAL results are the same as in the first report, so 17, 22 and 23 stay as they are.
+
+**Files:** Modify `hart_master_simulator.py`, `lib/scenarios.py` (`_dll_steps`), `hart_master_simulator_settings.json` (new name of 21), `docs/make_hart_test_report.py`, `tests/`, `Readme.md`, the spec.
+
+**Interfaces - Produces:** step key `frame` (ref: the exact bytes to send, preambles included; `cmd`, `use_long`, `master` describe the expected answer). `request_start(sent)`: index of the delimiter in sent bytes. `stray_bytes(raw, request)`; `parse_response()["trailing"]`. Report: `split_frame(raw, is_req)` with `lead` and `rest`, `has_preambles(steps)`, `examples(cmd, steps)`. The label names of task 5 are replaced.
+
+- [x] **Reception:** stray bytes between request and answer do not end it and are named in the result (`MAX_STRAY_BYTES`, `NO_ANSWER_S`); tests with a port that delivers bytes at given times.
+- [x] **Offline device:** reads byte by byte like the firmware; one named fault for each new DLL test, and `DETECTS` shows that 21 finds it.
+- [x] **Scenario 21:** 260 steps from the test matrix; a test compares the frames with the matrix, others count the 88 delimiters and the 40 answers of DLL035.
+- [x] **Report generator:** bytes in front of and behind a frame, wrong byte counts, burst bit, Cmd255, reasons for silence; DLL035 is no longer described as corrected in V2.34. Old logs: only four lines of the report change.
+- [x] **Review fixes** (one independent review): echo without its first bytes; response preambles only changed if they can be restored; DLL032 relative to the device's own polling address; a normal Cmd1 after every ignored frame of DLL001C/D/F and DLL004; the time-out is for the start of an answer (`MAX_ANSWER_S`); inaccurate sentences.
+- [x] **Verification:** full test suite; RUN ALL in the GUI on the emulated V2.38 and V2.37 (all pass), V2.36 (only the steps named in task 8 fail) and V2.33 (in 21 only the six DLL002 steps that the tester failed); real-time runs of 21 (200 s) and of 22 with the shortest time-out; reports of these logs and of the three bench logs.
