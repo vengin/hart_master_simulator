@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 from lib.hart_codec import decode_packed_ascii                    # noqa: E402
 from hart_master_simulator import (UNIT_CODES, response_code_text,   # noqa: E402
                                    COMM_STATUS_BITS, DEVICE_STATUS_BITS,
-                                   KNOWN_MANUFACTURERS_16)
+                                   KNOWN_MANUFACTURERS_16, request_start)
 from lib import scenarios as SCN                                  # noqa: E402
 
 TOOL = "HART Master Simulator v1.3.0"
@@ -82,6 +82,7 @@ CMD_NAMES = {
   59: "Write Number of Response Preambles",
   99: "(undefined command number)",
   108: "Write Burst Mode Command Number", 109: "Burst Mode Control",
+  255: "(undefined command number)",
 }
 UNIVERSAL = {0, 1, 2, 3, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
              21, 22, 38, 48}
@@ -89,7 +90,7 @@ UNIVERSAL = {0, 1, 2, 3, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 def cmd_class(c):
   if c in UNIVERSAL:
     return "Universal"
-  if c == 99:
+  if c in (99, 255):
     return "Invalid (negative test)"
   return "Common Practice"
 
@@ -354,13 +355,13 @@ def xor(b):
     c ^= x
   return c
 
-def split_frame(raw):
-  """Byte-level fields of a frame. Returns dict or None."""
-  i = 0
-  while i < len(raw) and raw[i] == 0xFF:
-    i += 1
+def split_frame(raw, is_req=False):
+  """Byte-level fields of a frame, with the other bytes in front of it ("lead", only for
+  requests) and behind it ("rest"). Returns dict or None."""
+  i = request_start(raw) if is_req else len(raw) - len(raw.lstrip(b"\xff"))
   if i + 4 > len(raw):
     return None
+  lead = raw[:i].rstrip(b"\xff")
   d = raw[i]
   alen = 5 if d & 0x80 else 1
   a = i + 1
@@ -371,9 +372,9 @@ def split_frame(raw):
   bc = raw[c + 1]
   data = raw[c + 2:c + 2 + bc]
   cs = raw[c + 2 + bc] if c + 2 + bc < len(raw) else None
-  return {"pre": i, "delim": d, "addr": raw[a:e], "a_off": a, "expansion": raw[e:c],
-          "cmd": raw[c], "c_off": c, "bc": bc, "data": data, "d_off": c + 2, "cs": cs,
-          "cs_off": c + 2 + bc, "cs_calc": xor(raw[i:c + 2 + bc]),
+  return {"lead": lead, "pre": i - len(lead), "delim": d, "addr": raw[a:e], "a_off": a,
+          "expansion": raw[e:c], "cmd": raw[c], "c_off": c, "bc": bc, "data": data, "d_off": c + 2,
+          "cs": cs, "cs_off": c + 2 + bc, "cs_calc": xor(raw[i:c + 2 + bc]), "rest": raw[c + 3 + bc:],
           "complete": len(data) == bc and cs is not None, "long": bool(d & 0x80)}
 
 
@@ -395,13 +396,15 @@ def addr_text(f):
 
 def frame_rows(raw, is_req):
   """Field table rows of a frame; an answer may be cut off anywhere."""
-  f = split_frame(raw)
+  f = split_frame(raw, is_req)
   if not f:
     return [(brange(0, len(raw)), "Incomplete frame", sp(raw), "no complete frame header")]
-  rows = [(brange(0, f["pre"]), "Preamble", f"FF ×{f['pre']}", f"{f['pre']} preamble bytes")
-          if f["pre"] else ("–", "Preamble", "–", "not in the log"),
-          (str(f["pre"]), "Delimiter", f"{f['delim']:02X}", delimiter_text(f["delim"])),
-          (brange(f["a_off"], len(f["addr"])), "Address", sp(f["addr"]), addr_text(f))]
+  n_lead, pre = len(f["lead"]), f["pre"]
+  rows = [(brange(0, n_lead), "Other bytes", sp(f["lead"]), "in front of the frame")] if n_lead else []
+  rows += [(brange(n_lead, pre), "Preamble", f"FF ×{pre}", f"{pre} preamble byte{'s'[:pre - 1]}")
+           if pre else ("–", "Preamble", "–", "none" if n_lead else "not in the log"),
+           (str(n_lead + pre), "Delimiter", f"{f['delim']:02X}", delimiter_text(f["delim"])),
+           (brange(f["a_off"], len(f["addr"])), "Address", sp(f["addr"]), addr_text(f))]
   if f["expansion"]:
     n = len(f["expansion"])
     rows.append((brange(f["c_off"] - n, n), "Expansion", sp(f["expansion"]),
@@ -429,6 +432,8 @@ def frame_rows(raw, is_req):
   rows.append((str(f["cs_off"]), "Checksum", f"{f['cs']:02X}",
                ("valid" if ok else f"INVALID – correct value would be {f['cs_calc']:02X}")
                + " (XOR of delimiter through last data byte)"))
+  if f["rest"]:
+    rows.append((brange(f["cs_off"] + 1, len(f["rest"])), "Other bytes", sp(f["rest"]), "behind the checksum"))
   return rows
 
 
@@ -479,7 +484,7 @@ def parse_log(path):
     i += 1
   for s in scns:
     for st in s["steps"]:
-      st["txf"] = split_frame(st["tx"]) if st["tx"] else None    # None: the step sent nothing
+      st["txf"] = split_frame(st["tx"], True) if st["tx"] else None    # None: the step sent nothing
       st["cmd"] = st["txf"]["cmd"] if st["txf"] else None
       st["rxf"] = split_frame(st["rx"]) if st["rx"] else None
       both = st["rxf"] and len(st["rxf"]["data"]) >= 2           # an answer may be cut off
@@ -527,8 +532,8 @@ def variant(st):
     addr = "long, broadcast"
   else:
     addr = "long"
-  pre = f", {f['pre']} pre." if f["pre"] else ""
-  extra = "" if f["cs"] == f["cs_calc"] else ", bad checksum"
+  pre = f", {f['pre']} pre." if f["pre"] or f["lead"] else ""
+  extra = ", incomplete" if f["cs"] is None else "" if f["cs"] == f["cs_calc"] else ", bad checksum"
   return f"{addr}, {master}{pre}{extra}"
 
 
@@ -1030,9 +1035,22 @@ def manual_scenarios(meta):
   return [int(n) for n in re.findall(r"(?:^|; )(\d+) - ", meta["skipped"])]
 
 
+def has_preambles(steps):
+  """False: the log was saved without "Show preambles". It still has the preambles behind
+  other bytes."""
+  return any(st["txf"] and st["txf"]["pre"] and not st["txf"]["lead"] for st in steps)
+
+
+def byte_0_text(steps):
+  """What the first byte of a frame in the log is."""
+  other = any(st["txf"] and st["txf"]["lead"] for st in steps)
+  return (("the first preamble byte" if has_preambles(steps) else "the delimiter")
+          + (", or the first of other bytes sent in front of it" if other else ""))
+
+
 def preamble_text(steps):
   """What the log shows about the number of response preambles."""
-  if not any(st["txf"] and st["txf"]["pre"] for st in steps):
+  if not has_preambles(steps):
     return ("The log was saved without preamble bytes (\"Show preambles\" was not ticked in the "
             "test tool), so it does not show how many preambles the DUT sends.")
   setting, seen = None, {}                       # (set, received) -> transaction IDs
@@ -1047,22 +1065,27 @@ def preamble_text(steps):
   short = {k: ids for k, ids in sorted(seen.items()) if k[1] < k[0]}
   more = "".join(f" More arrived in {id_list(ids)} ({got} bytes for the setting {n})."
                  for (n, got), ids in sorted(seen.items()) if got > n)
+  extra = (" A false byte 0xFF that the modem receives in front of a response counts as a preamble."
+           if more else "")
+  dll035 = (" Test DLL035 of the HART Test System counts the preambles as well; firmware V2.34 and V2.38 "
+            "changed the start of the response because of it.")
   set_in = "set in the DUT (Command 0 byte 12 / Command 59)"
   if not short:
     return (f"Every response arrived with {'at least the number of' if more else 'all'} preamble bytes "
-            f"{set_in}: " + and_list(sorted({n for n, _ in seen})) + "." + more)
+            f"{set_in}: " + and_list(sorted({n for n, _ in seen})) + "."
+            + (more + extra + dll035 if more else ""))
   less = [i for ids in short.values() for i in ids]
   full = [i for (n, got), ids in seen.items() if got == n for i in ids]
   counts = ", ".join(f"{got} bytes received for the setting {n}" if k == 0 else f"{got} for the setting {n}"
                      for k, (n, got) in enumerate(short))
   if len(less) < len(full):
-    text = f"The responses arrived with all preamble bytes {set_in}, except {and_list(less)}: {counts}"
+    text = f"The responses arrived with all preamble bytes {set_in}, except {id_list(less)}: {counts}"
   else:
     text = (f"Responses carry fewer preamble bytes than the number {set_in}: {counts}"
-            + (f"; the full count was received in {and_list(full)}" if full else ""))
-  return (text + "." + more + " The first preambles are lost while the carrier is still starting (test "
-          "DLL035 of the HART Test System, corrected in firmware V2.34). A receiver needs only 2 preambles to "
-          "synchronise (R2), so the frames are valid.")
+            + (f"; the full count was received in {id_list(full)}" if full else ""))
+  return (text + "." + more + " Preambles at the beginning are lost if the carrier of the DUT or the receiver "
+          "of the modem is not ready yet; 2 are enough for a receiver to synchronise (R2), so the frames are "
+          "valid." + extra + dll035)
 
 
 def silence_reason(st):
@@ -1070,9 +1093,15 @@ def silence_reason(st):
   f = st["txf"]
   if FRAME_TYPES.get(f["delim"] & 7) != "STX":
     return "frame that is not a request"
+  if f["pre"] < 2 and (f["pre"] or f["lead"]):
+    return "fewer than 2 preambles"
+  if f["expansion"]:
+    return "request with expansion bytes"
+  if f["cs"] is None:
+    return "incomplete frame"
   if f["cs"] != f["cs_calc"]:
     return "bad checksum" + (" on the broadcast address" if is_broadcast(f) else "")
-  if f["cmd"] in (11, 21):
+  if f["long"] and f["cmd"] in (11, 21):
     return "wrong tag"
   if is_broadcast(f):
     return "broadcast address with a command that must not be answered"
@@ -1099,24 +1128,32 @@ def silence_text(steps):
   return " ".join(text)
 
 
+def echoed(f):
+  """What a response repeats: command and address without the burst bit, which only a field
+  device in burst mode sets."""
+  return f["cmd"], f["addr"][0] & 0xBF, f["addr"][1:]
+
+
 def frame_checks(steps):
   """IDs of the responses with a wrong or missing checksum, of the requests with a wrong
   one, and of the undamaged responses that do not repeat the command and the address."""
   return ([st["id"] for st in steps if st["rx"] and not undamaged(st)],
           [st["id"] for st in steps if st["txf"] and st["txf"]["cs"] != st["txf"]["cs_calc"]],
-          [st["id"] for st in steps if undamaged(st)
-           and (st["rxf"]["cmd"], st["rxf"]["addr"]) != (st["cmd"], st["txf"]["addr"])])
+          [st["id"] for st in steps if undamaged(st) and echoed(st["rxf"]) != echoed(st["txf"])])
 
 
 def checksum_text(steps):
   bad_rx, bad_tx, no_echo = frame_checks(steps)
   n_rx, n_tx = (sum(bool(st[k]) for st in steps) for k in ("rx", "tx"))
+  wrong_count = any(f["cs"] is None or f["rest"] for f in (st["txf"] for st in steps) if f)
+  burst = any(f["addr"][0] & 0x40 for st in steps if undamaged(st) for f in (st["txf"], st["rxf"]))
   return ("Every checksum in the log was re-computed by the report generator, independently "
           f"of the test tool: {n_rx - len(bad_rx)} of {n_rx} response checksums are valid"
           + (f" (wrong or missing: {', '.join(bad_rx)})" if bad_rx else "")
           + f"; {n_tx - len(bad_tx)} request checksums are valid and {len(bad_tx)} requests "
-          f"({', '.join(bad_tx) or 'none'}) carry a deliberately wrong checksum. Every response "
-          "echoes the command number and the address of its request"
+          f"({', '.join(bad_tx) or 'none'}) carry a deliberately wrong checksum"
+          f"{' or byte count' if wrong_count else ''}. Every response "
+          f"echoes the command number and the address of its request{' (the burst bit is not compared)' * burst}"
           + (f", except {and_list(no_echo)}." if no_echo else "."))
 
 
@@ -1202,6 +1239,28 @@ def first(steps, pred):
     if pred(s):
       return s
   return None
+
+
+def examples(cmd, steps):
+  """The transactions of a command that the report shows decoded: a representative one, one for
+  each other response code and one for each address and reason without an answer; of Command 0
+  also the long address and the secondary master."""
+  answered = [s for s in steps if s["rx"]]
+  rep = (first(answered, lambda s: s["rc"] == 0 and bool(s["txf"]["data"]) is (cmd in REQ))
+         or first(answered, lambda s: s["rc"] == 0) or first(answered, bool) or steps[0])
+  shown = [rep]
+  for rc in sorted({s["rc"] for s in answered if s["rc"] is not None} - {rep["rc"]}):
+    shown.append(first(answered, lambda s, rc=rc: s["rc"] == rc))
+  if cmd == 0:
+    for pred in (lambda s: s["txf"]["long"], lambda s: not s["txf"]["addr"][0] & 0x80):
+      x = first(answered, pred)
+      if x and x not in shown:
+        shown.append(x)
+  silent = {}
+  for s in steps:
+    if not s["rx"]:
+      silent.setdefault((variant(s).split(",")[0], silence_reason(s) if passed(s) else "missing"), s)
+  return shown + [s for s in silent.values() if s not in shown]
 
 
 def build(args):
@@ -1307,15 +1366,14 @@ def build(args):
 
   # ---------------------------------------------------------------- 3
   B.heading("3  How to read the frame records", 1)
-  preambles = any(st["txf"]["pre"] for st in sent)
+  preambles = has_preambles(sent)
   B.para("Each HART frame is shown twice: first as the raw bytes exactly as logged "
          "(hexadecimal, in transmission order), then as a field table. In the field table, "
-         "\"Byte\" is the position in the frame counted from 0 "
-         f"({'the first preamble byte' if preambles else 'the delimiter'}), "
+         f"\"Byte\" is the position in the frame counted from 0 ({byte_0_text(sent)}), "
          "\"Raw\" are the bytes of the field and \"Value / meaning\" is the decoded content.")
   B.caption(3, "HART frame structure (R2)")
   B.table(["Field", "Length", "Content"], [
-    ("Preamble", "2–20 bytes", "0xFF bytes for receiver synchronisation"),
+    ("Preamble", "2 or more bytes", "0xFF bytes for receiver synchronisation"),
     ("Delimiter", "1 byte", "Frame type and address format: 0x02 / 0x82 request (STX), "
                             "0x06 / 0x86 response (ACK); bit 7 = long address, bits 6–5 = "
                             "number of expansion bytes, bits 4–3 = physical layer type"),
@@ -1406,30 +1464,14 @@ def build(args):
   B.heading("6  Command record", 1)
   B.para("One subsection per command number, in numerical order. Each subsection shows one "
          "representative transaction fully decoded, one decoded example for each other "
-         "response code that occurred, and a list of all transactions with this command.")
+         "response code that occurred and for each kind of request without an answer, and a "
+         "list of all transactions with this command.")
   FIELD_W = [900, 2700, 2340, 4140]
   for k, c in enumerate(cmds, 1):
     sts = by_cmd[c]
     B.heading(f"6.{k}  Command {c} – {CMD_NAMES.get(c, '?')}", 2)
     B.para(f"Class: {cmd_class(c)}. Transactions in this run: {len(sts)}.")
-    shown = []
-    rep = (first(sts, lambda s: s["rx"] and s["rc"] == 0 and s["txf"]["data"])
-           or first(sts, lambda s: s["rx"] and s["rc"] == 0)
-           or first(sts, lambda s: s["rx"]) or sts[0])
-    shown.append(rep)
-    for rc in sorted({s["rc"] for s in sts if s["rc"] is not None} - {rep["rc"]}):
-      shown.append(first(sts, lambda s, rc=rc: s["rc"] == rc))
-    if c == 0:   # address variants of the identity command
-      for pred in (lambda s: s["txf"]["long"] and s["rx"],
-                   lambda s: not (s["txf"]["addr"][0] & 0x80) and s["rx"]):
-        x = first(sts, pred)
-        if x and x not in shown:
-          shown.append(x)
-    for st in sts:     # one example of each kind of expected silence
-      if not st["rx"] and not any(not s["rx"] and variant(s).split(",")[0] ==
-                                  variant(st).split(",")[0] for s in shown):
-        shown.append(st)
-    for ex_n, st in enumerate(shown):
+    for ex_n, st in enumerate(examples(c, sts)):
       what = "Representative transaction" if ex_n == 0 else "Further example"
       res = short_result(st)
       B.para(f"{what} {st['id']} – \"{st['label']}\" – {res}", bold=True, after=40, keep=True)
