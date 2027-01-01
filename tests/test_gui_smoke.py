@@ -119,7 +119,7 @@ def test_gui_run_all_shows_overall_and_per_scenario_verdict(app, window, monkeyp
   if n_fail:
     assert overall.startswith("RUN ALL: FAIL - %d/%d" % (n_fail, len(auto))), overall
   else:
-    assert overall == "RUN ALL: PASS - %d/%d scenarios passed" % (len(auto), len(auto))
+    assert overall.startswith("RUN ALL: PASS - %d/%d scenarios passed" % (len(auto), len(auto)))
   assert window._btn_scenario_run.isEnabled() and window._btn_scenario_run_all.isEnabled()
 
 
@@ -149,6 +149,7 @@ def test_gui_run_selected_runs_only_checked_scenarios(app, window, monkeypatch):
     app.processEvents()
     seen.add(window._lbl_run_all_summary.text())
     assert time.time() < deadline, "Run Selected did not finish"
+  seen = {re.sub(r" \(~\d+:\d\d min left\)$", "", t) for t in seen}
   assert "RUN SELECTED: Scenario 2; running 1/3 - 0 PASS, 0 FAIL" in seen, seen
   assert "RUN SELECTED: Scenario 11; running 3/3 - 2 PASS, 0 FAIL" in seen, seen
   assert all("Scenario" in t for t in seen if "running" in t), seen
@@ -156,7 +157,111 @@ def test_gui_run_selected_runs_only_checked_scenarios(app, window, monkeypatch):
   results = {n: window._scn_list.item(r, 1).text() for n, r in window._scn_rows.items()}
   assert all(results[n] == "✓ PASS" for n in picked), results
   assert all(results[n] == "" for n in SCENARIOS if n not in picked), results
-  assert window._lbl_run_all_summary.text() == "RUN SELECTED: PASS - 3/3 scenarios passed"
+  assert window._lbl_run_all_summary.text().startswith("RUN SELECTED: PASS - 3/3 scenarios passed")
+
+
+# ------------------------------------------------------------ time of the scenarios
+def _shown_s(text):
+  """'... ~3:15 ...' -> 195"""
+  minutes, seconds = re.search(r"(\d+):(\d\d)", text).groups()
+  return 60 * int(minutes) + int(seconds)
+
+
+def _times(window):
+  return {n: window._scn_list.item(row, 3).text() for n, row in window._scn_rows.items()}
+
+
+def _named(*numbers):
+  return [n for n in SCENARIOS if n.split(" - ")[0] in numbers]
+
+
+def test_estimated_time_of_each_scenario_follows_the_link_settings(app, window):
+  sweep, = _named("4")                       # 15 of its 16 addresses are silent
+  assert window._scn_list.horizontalHeaderItem(3).text() == "Time"
+  assert all(t.startswith("~") for t in _times(window).values())
+  assert _times(window)[sweep] == "~0:40"
+  window._spin_timeout.setValue(0.5)
+  assert _times(window)[sweep] == "~0:20"
+  window._spin_preambles.setValue(30)
+  assert _times(window)[sweep] == "~0:25"
+
+
+def test_run_buttons_show_the_time_of_their_scenarios(app, window):
+  seconds = {n: _shown_s(t) for n, t in _times(window).items()}
+  auto = [n for n in SCENARIOS if not SCENARIOS[n].get("manual_only")]
+  gaps = window.RUN_ALL_GAP_MS / 1000 * len(auto)
+  run_all = window._btn_scenario_run_all.text()
+  assert re.fullmatch(r"▶▶  RUN ALL  \(~\d+:\d\d min\)", run_all)
+  assert _shown_s(run_all) == pytest.approx(sum(seconds[n] for n in auto) + gaps, abs=20)
+  window._set_all_scenarios_checked(False)
+  assert window._btn_scenario_run.text() == "▶  RUN SELECTED"
+  sweep, power_cycle = _named("4", "15")
+  window._scn_list.item(window._scn_rows[sweep], 0).setCheckState(sim.Qt.Checked)
+  assert window._btn_scenario_run.text() == "▶  RUN SELECTED  (~0:45 min)"     # with the gap
+  window._scn_list.item(window._scn_rows[power_cycle], 0).setCheckState(sim.Qt.Checked)
+  assert window._btn_scenario_run.text() == "▶  RUN SELECTED  (~0:50 min + operator)"
+
+
+@pytest.fixture
+def timed_run(app, window, monkeypatch):
+  """RUN SELECTED of scenarios 4 and 10; waiting takes (virtual) time -> texts of the summary."""
+  monkeypatch.setattr(sim.HartMasterSim, "RUN_ALL_GAP_MS", 0)
+  monkeypatch.setattr(sim.ScenarioRunner, "_sleep", lambda self, s: sim.time.sleep(s))
+  window._set_all_scenarios_checked(False)
+  for n in _named("4", "10"):
+    window._scn_list.item(window._scn_rows[n], 0).setCheckState(sim.Qt.Checked)
+  slave = FakeSlave()
+  slave.is_open = True
+  window._worker._port, window._connected = slave, True
+  texts, label = [], window._lbl_run_all_summary
+  show = label.setText
+  monkeypatch.setattr(label, "setText", lambda text: (texts.append(text), show(text)))
+  window._run_selected_scenarios()
+  _wait_run_finished(app, window)
+  return texts
+
+
+def test_measured_time_replaces_the_estimated_one(window, timed_run):
+  times = _times(window)
+  sweep, identity = _named("4", "10")
+  assert 35 <= _shown_s(times[sweep]) <= 45 and 2 <= _shown_s(times[identity]) <= 8
+  assert all((n in (sweep, identity)) != t.startswith("~") for n, t in times.items()), times
+  both = _shown_s(times[sweep]) + _shown_s(times[identity])
+  summary = window._lbl_run_all_summary.text()
+  assert summary.startswith("RUN SELECTED: PASS - 2/2 scenarios passed (")
+  assert _shown_s(summary) == pytest.approx(both, abs=2)
+  window._spin_timeout.setValue(1.0)             # estimated ones follow, measured ones stay
+  assert _times(window)[sweep] == times[sweep]
+  window._run_selected_scenarios()               # the next run begins with estimates again
+  assert _times(window)[sweep].startswith("~")
+  _wait_run_finished(QApplication.instance(), window)
+
+
+def test_time_that_is_left_counts_down(window, timed_run):
+  left = [_shown_s(t) for t in timed_run if t.endswith("min left)")]
+  assert left == sorted(left, reverse=True)
+  assert set(range(5, 50, 5)) <= set(left)       # also within scenario 4, which takes 40 s
+
+
+def test_times_are_in_the_frame_log(window, timed_run, tmp_path):
+  log = "\n".join(window._session_log)
+  assert re.search(r"═══ RUN SELECTED: sequential order ═══  ~0:\d\d min\n", log)
+  assert re.search(r"═══ SCENARIO 4 START \[1/2\]: .* ═══  ~0:40 min\n", log)
+  assert re.search(r"═══ SCENARIO 4 DONE: Done: .* ═══  0:\d\d min\n", log)
+  assert re.search(r"  PASS +16/16 steps +0:\d\d  4 - Multi-Drop", log)
+  assert re.search(r"═══ RUN SELECTED: PASS - 2/2 scenarios passed \(0:\d\d min\) ═══", log)
+
+
+def test_report_reads_a_log_with_times(window, timed_run, tmp_path):
+  pytest.importorskip("docx")
+  sys.path.insert(0, os.path.join(os.path.dirname(HERE), "docs"))
+  import make_hart_test_report as report
+  path = tmp_path / "log.txt"
+  path.write_text("\n".join(window._session_log), encoding="utf-8")
+  scns = report.parse_log(str(path))[0]
+  assert [f"{s['no']} - {s['title']}" for s in scns] == _named("4", "10")
+  assert [s["done"] for s in scns] == ["Done: %d/%d OK, 0 failed" % (n, n)
+                                       for n in (len(s["steps"]) for s in scns)]
 
 
 def test_gui_checked_scenarios_are_remembered(app, window):

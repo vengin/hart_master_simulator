@@ -1160,6 +1160,36 @@ class TaskbarProgress:
       self._progress.stop()
 
 
+# Pauses of a step that names none of its own
+DELAY_PRE_S, DELAY_POST_S = 0.3, 0.2
+# For the estimated time of a step: characters of a request behind its preambles, and the time
+# from its end until the answer has arrived (begun after about 60 ms, 30 characters, 50 ms of silence)
+REQUEST_CHARS, ANSWER_S = 10, 0.42
+
+
+def step_time_s(step: dict, preambles: int, timeout: float, poll_addr: int = 0) -> float:
+  """About how long ScenarioRunner takes for a step that passes. Of a manual step only the
+  pause behind it counts, not what the operator does."""
+  if "manual" in step:
+    return step.get("delay_post", 0.0)
+  silent = step.get("expect_no_response") or (
+    step.get("_addr", poll_addr) != poll_addr and not step_is_strict(step))
+  answer = min(step.get("timeout", timeout), timeout) if silent else ANSWER_S
+  request = ((step.get("preambles") or preambles) + REQUEST_CHARS) * HART_BITS_PER_CHAR / HART_BAUD
+  return step.get("delay_pre", DELAY_PRE_S) + request + answer + step.get("delay_post", DELAY_POST_S)
+
+
+def min_s(seconds: float) -> str:
+  """83.2 -> '1:23'"""
+  minutes, rest = divmod(round(seconds), 60)
+  return f"{minutes}:{rest:02d}"
+
+
+def about(seconds: float) -> str:
+  """An estimated time, no more exact than it is: 83.2 -> '~1:25'"""
+  return "~" + min_s(max(5 * round(seconds / 5), 5))
+
+
 class ScenarioRunner(QThread):
   """Executes a scenario step list sequentially on the serial port."""
   step_started  = pyqtSignal(int, str, str)       # step_idx, label, note
@@ -1286,8 +1316,8 @@ class ScenarioRunner(QThread):
 
       cmd      = step["cmd"]
       use_long = step.get("use_long", False)
-      delay_pre  = step.get("delay_pre", 0.3)
-      delay_post = step.get("delay_post", 0.2)
+      delay_pre  = step.get("delay_pre", DELAY_PRE_S)
+      delay_post = step.get("delay_post", DELAY_POST_S)
       corrupt_cs        = step.get("_corrupt_cs", False)
       expect_no_resp    = step.get("expect_no_response", False)
       step_addr = step.get("_addr", self._poll_addr)
@@ -1463,11 +1493,14 @@ class HartMasterSim(QMainWindow):
     self._log_band = None       # background of the transaction being logged
     self._scenario_runner = None
     self._scn_step_view = {}    # scenario name -> results of its last run (step table)
+    self._scn_seconds = {}      # scenario name -> measured time in the last run
+    self._scn_started = self._run_all_started = time.perf_counter()
     self._run_all_queue = []
     self._run_all_total = 0
     self._run_all_ok = 0
     self._run_all_fail = 0
     self._run_all_current = None
+    self._run_all_step = 0      # step that the current scenario is at
     self._run_all_active = False
     self._run_all_results = []
     self._run_all_title = "RUN ALL"
@@ -2590,19 +2623,22 @@ class HartMasterSim(QMainWindow):
     left_layout.setContentsMargins(0, 0, 0, 0)
     left_layout.setSpacing(6)
 
-    self._scn_list = QTableWidget(0, 3)
-    self._scn_list.setHorizontalHeaderLabels(["Scenario", "Result", "Steps OK"])
+    self._scn_list = QTableWidget(0, 4)
+    self._scn_list.setHorizontalHeaderLabels(["Scenario", "Result", "Steps OK", "Time"])
     sl_header = self._scn_list.horizontalHeader()
     sl_header.setSectionResizeMode(QHeaderView.Fixed)    # results take no room from the names
     sl_header.setSectionResizeMode(0, QHeaderView.Stretch)
     self._scn_list.setColumnWidth(1, 88)
     self._scn_list.setColumnWidth(2, 78)
+    self._scn_list.setColumnWidth(3, 62)
     self._scn_list.verticalHeader().setVisible(False)
     self._scn_list.setEditTriggers(QTableWidget.NoEditTriggers)
     self._scn_list.setSelectionBehavior(QTableWidget.SelectRows)
     self._scn_list.setSelectionMode(QTableWidget.SingleSelection)
     self._scn_list.setToolTip(
-      "Tick the scenarios for RUN SELECTED.\nClick a row to show its steps and description.")
+      "Tick the scenarios for RUN SELECTED.\nClick a row to show its steps and description.\n"
+      "Time (min:s): ~ is estimated for the Preambles and the Timeout set on the left, without\n"
+      "the operator's part of a manual scenario. Once a scenario has run, it is the measured time.")
     self._scn_rows = {}                 # scenario name -> row
     checked = self._load_checked_scenarios()
     for row, name in enumerate(SCENARIOS):
@@ -2616,6 +2652,7 @@ class HartMasterSim(QMainWindow):
       self._scn_list.setItem(row, 0, name_item)
       self._scn_list.setItem(row, 1, QTableWidgetItem("-"))
       self._scn_list.setItem(row, 2, QTableWidgetItem(""))
+      self._scn_list.setItem(row, 3, QTableWidgetItem(""))
       self._scn_rows[name] = row
     self._scn_list.itemChanged.connect(self._on_scn_list_item_changed)
     self._scn_list.currentCellChanged.connect(self._on_scn_list_current_changed)
@@ -2737,6 +2774,8 @@ class HartMasterSim(QMainWindow):
     layout.addWidget(self._lbl_run_all_summary)
 
     self._update_checked_count()
+    for spin in (self._spin_preambles, self._spin_timeout, self._spin_addr):
+      spin.valueChanged.connect(self._show_times)
     self._scn_list.setCurrentCell(0, 0)
     self._show_scenario(next(iter(SCENARIOS)))
     return w
@@ -2794,6 +2833,34 @@ class HartMasterSim(QMainWindow):
 
   def _update_checked_count(self):
     self._lbl_scn_checked.setText(f"{len(self._checked_scenarios())}/{len(SCENARIOS)} checked")
+    self._show_times()
+
+  @staticmethod
+  def _automatic_scenarios() -> list:
+    return [n for n in SCENARIOS if not SCENARIOS[n].get("manual_only")]
+
+  def _scenario_s(self, name: str, first_step: int = 0) -> float:
+    """Estimated time of a scenario, or of its rest from `first_step` on."""
+    link = self._spin_preambles.value(), self._spin_timeout.value(), self._spin_addr.value()
+    return sum(step_time_s(step, *link) for step in SCENARIOS[name].get("steps", [])[first_step:])
+
+  def _batch_s(self, names: list) -> float:
+    return sum(self._scenario_s(n) + self.RUN_ALL_GAP_MS / 1000 for n in names)
+
+  def _batch_time(self, names: list) -> str:
+    """'~10:25 min', or '~1:40 min + operator' with manual scenarios."""
+    manual = any(SCENARIOS[n].get("manual_only") for n in names)
+    return f"{about(self._batch_s(names))} min{' + operator' if manual else ''}"
+
+  def _show_times(self, *_):
+    """Estimated time of each scenario without a measured one, and of both runs."""
+    for name, row in self._scn_rows.items():
+      if name not in self._scn_seconds:
+        self._scn_list.item(row, 3).setText(about(self._scenario_s(name)))
+    for button, text, names in (
+        (self._btn_scenario_run, "▶  RUN SELECTED", self._checked_scenarios()),
+        (self._btn_scenario_run_all, "▶▶  RUN ALL", self._automatic_scenarios())):
+      button.setText(f"{text}  ({self._batch_time(names)})" if names else text)
 
   def _on_scn_list_current_changed(self, row, col, prev_row, prev_col):
     # While a run is active the details pane follows the running scenario
@@ -2914,6 +2981,7 @@ class HartMasterSim(QMainWindow):
 
     self._scenario_progress.setMaximum(len(steps))
     self._scenario_progress.setValue(0)
+    self._scn_started = time.perf_counter()
     self._update_taskbar(0)
     self._set_run_buttons(True)
     self._lbl_scenario_summary.setText(f"Running: {name}")
@@ -2936,7 +3004,7 @@ class HartMasterSim(QMainWindow):
     self._run_batch("RUN SELECTED", names, [])
 
   def _run_all_scenarios(self):
-    names = [n for n in SCENARIOS if not SCENARIOS[n].get("manual_only")]
+    names = self._automatic_scenarios()
     skipped = [n for n in SCENARIOS if SCENARIOS[n].get("manual_only")]
     self._run_batch("RUN ALL", names, skipped)
 
@@ -2951,11 +3019,11 @@ class HartMasterSim(QMainWindow):
     if self._chk_random_order.isChecked():
       seed = int(time.time() * 1000) & 0xFFFFFFFF
       random.Random(seed).shuffle(names)
-      self._log_info(f"\n\n═══ {title}: random order ═══")
+      self._log_info(f"\n\n═══ {title}: random order ═══  {self._batch_time(names)}")
       order = list(SCENARIOS.keys())
       self._log_info("Order: " + " → ".join(f"#{order.index(n)+1}" for n in names))
     else:
-      self._log_info(f"\n\n═══ {title}: sequential order ═══")
+      self._log_info(f"\n\n═══ {title}: sequential order ═══  {self._batch_time(names)}")
     if skipped:
       self._log_info("Skipped (operator interaction needed, use RUN SELECTED): "
                      + "; ".join(skipped))
@@ -2968,8 +3036,11 @@ class HartMasterSim(QMainWindow):
     self._run_all_current = None
     self._run_all_active = True
     self._run_all_results = []          # (name, verdict, ok_steps, total_steps)
+    self._run_all_started = time.perf_counter()
 
     # Results column: clear everything, mark what this run will do
+    self._scn_seconds.clear()
+    self._show_times()
     for n in SCENARIOS:
       self._set_scn_result(n, "", "", "#94a3b8")
     for n in names:
@@ -2996,25 +3067,29 @@ class HartMasterSim(QMainWindow):
     title = getattr(self, "_run_all_title", "RUN ALL")
     done = self._run_all_ok + self._run_all_fail
     total = self._run_all_total
+    took = f"({min_s(time.perf_counter() - self._run_all_started)} min)"
     if aborted or final:
       self._taskbar.finish(passed=self._run_all_fail == 0, aborted=aborted)
     if aborted:
       text = (f"{title}: ABORTED - {done}/{total} scenarios run, "
-              f"{self._run_all_ok} PASS, {self._run_all_fail} FAIL")
+              f"{self._run_all_ok} PASS, {self._run_all_fail} FAIL {took}")
       color = "#fbbf24"
     elif final:
       if self._run_all_fail == 0:
-        text = f"{title}: PASS - {self._run_all_ok}/{total} scenarios passed"
+        text = f"{title}: PASS - {self._run_all_ok}/{total} scenarios passed {took}"
         color = "#4ade80"
       else:
         text = (f"{title}: FAIL - {self._run_all_fail}/{total} scenarios failed, "
-                f"{self._run_all_ok} passed")
+                f"{self._run_all_ok} passed {took}")
         color = "#f87171"
     else:
       current = self._run_all_current
       scn = f"Scenario {current.split(' - ')[0]}; " if current else ""
+      left = self._batch_s(self._run_all_queue)
+      if current:
+        left += self._scenario_s(current, self._run_all_step)
       text = (f"{title}: {scn}running {min(done + 1, total)}/{total} - "
-              f"{self._run_all_ok} PASS, {self._run_all_fail} FAIL")
+              f"{self._run_all_ok} PASS, {self._run_all_fail} FAIL ({about(left)} min left)")
       color = "#f87171" if self._run_all_fail else "#e2e8f0"
     self._lbl_run_all_summary.setText(text)
     self._lbl_run_all_summary.setStyleSheet(
@@ -3024,7 +3099,8 @@ class HartMasterSim(QMainWindow):
   def _log_run_all_results(self, header: str):
     self._log_info(f"\n═══ {header} ═══")
     for name, verdict, ok_steps, total_steps in self._run_all_results:
-      self._log_info(f"  {verdict:<7} {ok_steps}/{total_steps} steps  {name}",
+      steps = f"{ok_steps}/{total_steps}"
+      self._log_info(f"  {verdict:<7} {steps:>7} steps {min_s(self._scn_seconds[name]):>6}  {name}",
                      color=LOG_RX_OK_COLOR if verdict == "PASS" else LOG_RX_ERR_COLOR)
 
   def _advance_run_all(self):
@@ -3045,7 +3121,7 @@ class HartMasterSim(QMainWindow):
       return
 
     name = self._run_all_queue.pop(0)
-    self._run_all_current = name
+    self._run_all_current, self._run_all_step = name, 0
     remaining = len(self._run_all_queue)
     current = self._run_all_total - remaining
 
@@ -3060,7 +3136,9 @@ class HartMasterSim(QMainWindow):
     self._set_scn_result(name, "⏳ running", "", "#fbbf24")
     self._update_run_all_summary()
     num, title = self._split_scn_name(name)
-    self._log_info(f"\n\n═══ SCENARIO {num + ' ' if num else ''}START [{current}/{self._run_all_total}]: {title} ═══")
+    # Times behind the closing ═══: the test report generator does not read them
+    self._log_info(f"\n\n═══ SCENARIO {num + ' ' if num else ''}START [{current}/{self._run_all_total}]: "
+                   f"{title} ═══  {about(self._scenario_s(name))} min")
     self._start_runner(name, steps, self._on_run_all_step_done)
 
   def _on_run_all_step_done(self, ok_count: int, fail_count: int):
@@ -3072,6 +3150,9 @@ class HartMasterSim(QMainWindow):
     self._run_all_current = None
     total_steps = len(getattr(self, "_active_steps", []) or [])
     steps_txt = f"{ok_count}/{total_steps}"
+    if name:
+      self._scn_seconds[name] = time.perf_counter() - self._scn_started
+      self._scn_list.item(self._scn_rows[name], 3).setText(min_s(self._scn_seconds[name]))
     if self._run_all_queue is None:
       # Aborted mid-scenario: record it but don't count it as PASS/FAIL
       self._run_all_active = False
@@ -3132,6 +3213,9 @@ class HartMasterSim(QMainWindow):
       runner.wait(wait_ms)
 
   def _on_scenario_step_start(self, idx: int, label: str, note: str):
+    self._run_all_step = idx
+    if self._run_all_queue is not None:             # not aborted
+      self._update_run_all_summary()
     if idx > 0:
       self._append_log("")     # Add empty line before each new step
     self._log_info(f"  [{idx+1}] {label}")
@@ -3265,7 +3349,8 @@ class HartMasterSim(QMainWindow):
       view["summary"] = (summary, f"color: {color}; font-weight: bold;")
       view["hints"] = self._scenario_hints.toPlainText()
     num, _ = self._split_scn_name(getattr(self, "_active_scn_name", "") or "")
-    self._log_info(f"═══ SCENARIO {num + ' ' if num else ''}DONE: {summary} ═══")
+    took = min_s(time.perf_counter() - self._scn_started)
+    self._log_info(f"═══ SCENARIO {num + ' ' if num else ''}DONE: {summary} ═══  {took} min")
 
     if fail_count > 0:
       self._scenario_hints.append(
