@@ -34,11 +34,11 @@ Diagnostic and simulation tool for testing HART slave devices and monitoring pro
 - `tests/`: offline tests (no serial port): `fake_slave.py` models the HART 7 device, `test_simulator.py` runs every scenario against it and against fault-injected variants, `test_restore.py` checks that no test value stays in the device after lost answers, ABORT or Cancel, `test_gui_smoke.py` runs scenarios through the GUI off-screen, `test_device_model.py` / `test_device_tab.py` test the Device tab, `test_report.py` the report generator (needs `python-docx`). Run with `python -m pytest -q tests`.
   - `test_emulator.py` runs every scenario on the real BUOS firmware, compiled into the board emulator of the solar481 repository (`dev/buos_src/emu`), in virtual time (`emu_port.py`). It looks for the firmware in `../solar481/dev/buos_src` or in the folder that the environment variable `BUOS_SRC` names, and is skipped if it is not there; the emulator is built with `setuptools` and the MSVC Build Tools. Firmware that does not compile is an error, not a skip.
 - `style.qss`: StyleSheet providing unified dark theme across interface components.
-- `docs/screenshots/`: GUI screenshots used below.
+- `docs/screenshots/`: GUI screenshots used below, taken by `docs/screenshots.py`.
 - `docs/`: maintenance scripts:
   - `make_hart_test_report.py`: generates the BUOS HART functional test report (BUOS-FTR-001, .docx) from the saved log of a RUN ALL run (with "Show preambles" ticked before the run, or the report cannot show the response preambles); the log file is embedded in Appendix A. For an old log, use the repository version that recorded it: a scenario whose steps have changed since is reported without its description. Needs `python-docx` and the template `docs/BUOS-HWAS-001_HWArchitecture_RevA_2026-11-12.docx` (not in the repository; `--template` to use another). `python docs/make_hart_test_report.py --log "logs/<log>.txt" --fw X.YY [--out <file.docx>]`; document number, revision, date and author are set in the `DOC` dict at the top of the script.
-  - `retitle.py`: updates the window-title version in all screenshots (see *Releasing a new version*). Needs `numpy` and `Pillow`.
-  - `device_screenshot.py`: retakes the Device tab screenshot with a made-up demo device (no real device data), in the window frame of the Frame Log screenshot. Needs `numpy` and `Pillow`.
+  - `screenshots.py`: retakes all screenshots with a made-up demo device (no real device data), in about one minute. The window stays outside the screen meanwhile. Needs `numpy`, `Pillow` and Windows at 100 % scaling.
+  - `retitle.py`: changes only the version in the title bar of existing screenshots; not needed if `screenshots.py` has retaken them. Needs `numpy` and `Pillow`.
   - `png_min.py`: lossless PNG re-encoder (smallest RGB PNG, pixel-identical); `python docs/png_min.py docs/screenshots/*.png`. Needs `numpy` and `Pillow`.
 - `logs/`: frame logs saved from the GUI (Save Log).
 
@@ -67,15 +67,7 @@ python hart_master_simulator.py
 1. Change the version in `setWindowTitle("HART Master Simulator  vX.Y.Z")` in `hart_master_simulator.py`
    and in `TOOL` in `docs/make_hart_test_report.py`.
 2. Run `python -m pytest -q tests`.
-3. Run `python docs/retitle.py` (add `--dry-run` to only check). It reads the new version from
-   `hart_master_simulator.py` (fallback: `--version X.Y.Z`), lets Windows draw the new title in a
-   temporary window and pastes it over the old title in every screenshot. The old version is found
-   from the git history (or given with `--old X.Y.Z`); a screenshot is only changed if its title is
-   pixel-identical to that old title rendered the same way, and nothing but the title changes.
-   Needs Windows at 100 % scaling with the light title bar; don't use mouse/keyboard while it runs.
-   Screenshots whose content changed still have to be retaken.
-   If the Device tab changed, first run `python docs/device_screenshot.py` (it copies the old title,
-   which retitle.py then updates).
+3. Run `python docs/screenshots.py`. It retakes all screenshots with the new version in the title bar.
 4. Commit and tag (`git tag vX.Y.Z`).
 
 ## Screenshots
